@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PocketAgent</string>
+    <string name="share_label">发送给 PocketAgent</string>
+    <string name="accessibility_service_label">PocketAgent 屏幕操控服务</string>
+    <string name="accessibility_service_desc">仅在开启实验室「Phone Use」功能时使用，用于提取界面节点树与执行点击/滑动/输入等辅助操作；密码框硬性禁止访问，金融/支付及敏感操作将强制弹窗人工确认。</string>
+</resources>

@@ -1,0 +1,99 @@
+package com.pocketagent.core.agent
+
+import com.pocketagent.data.db.UserMemoryEntity
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.time.ZoneId
+import java.time.ZonedDateTime
+
+class SystemPromptBuilderTest {
+
+    private val builder = SystemPromptBuilder()
+    private val fixedTime = ZonedDateTime.of(2026, 12, 25, 1, 20, 0, 0, ZoneId.of("Asia/Shanghai"))
+    private val sampleMemories = listOf(
+        UserMemoryEntity(id = "m1", category = "folder_rule", content = "发票放到 Documents/发票/", updatedAt = 1L)
+    )
+
+    @Test
+    fun build_defaultEnabled_includesDefaultAndAppendsCustom() {
+        val result = builder.build(
+            hasAllFilesAccess = true,
+            memories = sampleMemories,
+            phoneUseEnabled = true,
+            accessibilityConnected = true,
+            useDefaultPrompt = true,
+            customPrompt = "每次回复末尾加上完成时间。",
+            now = fixedTime
+        )
+        assertTrue(result.contains("PocketAgent"))
+        assertTrue(result.contains("发票放到 Documents/发票/"))
+        assertTrue(result.contains("用户自定义指令："))
+        assertTrue(result.contains("每次回复末尾加上完成时间。"))
+    }
+
+    @Test
+    fun build_defaultDisabledAndEmptyCustom_returnsBlank() {
+        val result = builder.build(
+            hasAllFilesAccess = true,
+            memories = sampleMemories,
+            phoneUseEnabled = true,
+            accessibilityConnected = true,
+            useDefaultPrompt = false,
+            customPrompt = "   \n  ",
+            now = fixedTime
+        )
+        assertEquals("", result)
+    }
+
+    @Test
+    fun build_defaultDisabledWithCustom_returnsOnlyCustomPrompt() {
+        val result = builder.build(
+            hasAllFilesAccess = true,
+            memories = sampleMemories,
+            phoneUseEnabled = true,
+            accessibilityConnected = true,
+            useDefaultPrompt = false,
+            customPrompt = "你是一个极简助手，直接回答。",
+            now = fixedTime
+        )
+        assertEquals("你是一个极简助手，直接回答。", result)
+        assertFalse(result.contains("PocketAgent"))
+        assertFalse(result.contains("常用真实目录参考"))
+    }
+
+    @Test
+    fun buildDefaultPrompt_isIdenticalAcrossDifferentMinutesSameDay_andStaticPrecedesDynamic() {
+        val t1 = ZonedDateTime.of(2026, 12, 25, 1, 20, 0, 0, ZoneId.of("Asia/Shanghai"))
+        val t2 = ZonedDateTime.of(2026, 12, 25, 14, 55, 30, 0, ZoneId.of("Asia/Shanghai"))
+
+        val p1 = builder.buildDefaultPrompt(
+            hasAllFilesAccess = true,
+            memories = sampleMemories,
+            phoneUseEnabled = true,
+            accessibilityConnected = true,
+            now = t1
+        )
+        val p2 = builder.buildDefaultPrompt(
+            hasAllFilesAccess = true,
+            memories = sampleMemories,
+            phoneUseEnabled = true,
+            accessibilityConnected = true,
+            now = t2
+        )
+
+        assertEquals(p1, p2)
+        assertFalse(p1.contains("01:20"))
+        assertFalse(p1.contains("14:55"))
+        assertTrue(p1.contains("2026-12-25"))
+        assertTrue(p1.contains("system_action"))
+        assertTrue(p1.contains("调整单轮最大思考步数"))
+
+        val staticRulesIdx = p1.indexOf("核心规范")
+        val dateIdx = p1.indexOf("当前日期：")
+        val memoryIdx = p1.indexOf("用户个人长期记忆")
+        assertTrue(staticRulesIdx in 0 until dateIdx)
+        assertTrue(dateIdx < memoryIdx)
+    }
+}

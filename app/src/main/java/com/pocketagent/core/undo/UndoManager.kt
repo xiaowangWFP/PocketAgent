@@ -85,6 +85,19 @@ class UndoManager(
             dest
         }
 
+    suspend fun backupFileBeforeEdit(source: File, batchId: String, itemId: String): File =
+        withContext(Dispatchers.IO) {
+            if (!source.exists()) throw IOException("源文件不存在：${source.absolutePath}")
+            val batchDir = File(trashRoot, batchId)
+            if (!batchDir.exists() && !batchDir.mkdirs()) {
+                throw IOException("无法创建备份目录：${batchDir.absolutePath}")
+            }
+            val safeId = itemId.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+            val dest = File(batchDir, "${safeId}_${source.name}")
+            source.copyTo(dest, overwrite = true)
+            dest
+        }
+
     fun moveFileSafely(source: File, target: File) {
         if (!source.exists()) throw IOException("源文件不存在：${source.absolutePath}")
         target.parentFile?.let { parent ->
@@ -131,6 +144,17 @@ class UndoManager(
                             dir.delete()
                             restored++
                         }
+                    }
+                    "BACKUP_EDIT" -> {
+                        val backup = File(entry.targetPath)
+                        if (!backup.exists()) {
+                            throw IOException("备份文件已不存在，无法还原：${entry.targetPath}")
+                        }
+                        val original = File(entry.sourcePath)
+                        original.parentFile?.mkdirs()
+                        backup.copyTo(original, overwrite = true)
+                        backup.delete()
+                        restored++
                     }
                     "RENAME", "MOVE", "TRASH" -> {
                         val current = File(entry.targetPath)

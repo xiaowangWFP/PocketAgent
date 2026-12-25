@@ -4,6 +4,7 @@ import com.pocketagent.core.llm.AgentMessage
 import com.pocketagent.core.llm.ConnectionTestResult
 import com.pocketagent.core.llm.LlmProvider
 import com.pocketagent.core.llm.LlmStreamEvent
+import com.pocketagent.core.llm.ModelCapabilities
 import com.pocketagent.core.llm.ModelProfile
 import com.pocketagent.core.llm.ProviderType
 import com.pocketagent.core.llm.ToolCallRequest
@@ -41,7 +42,8 @@ class AgentRuntimeTest {
 
         override fun streamChat(
             messages: List<AgentMessage>,
-            tools: List<ToolDefinition>
+            tools: List<ToolDefinition>,
+            reasoningEffort: String?
         ): Flow<LlmStreamEvent> = flow {
             val events = script.getOrElse(turn++) { listOf(LlmStreamEvent.Done) }
             events.forEach { emit(it) }
@@ -184,7 +186,8 @@ class AgentRuntimeTest {
 
             override fun streamChat(
                 messages: List<AgentMessage>,
-                tools: List<ToolDefinition>
+                tools: List<ToolDefinition>,
+                reasoningEffort: String?
             ): Flow<LlmStreamEvent> = flow {
                 capturedMessages = messages
                 emit(LlmStreamEvent.TextDelta("收到"))
@@ -275,6 +278,7 @@ class AgentRuntimeTest {
         val completed = events.filterIsInstance<AgentEvent.RunCompleted>().single()
 
         assertEquals("3500", completed.uiMetadata["usagePromptTokens"])
+        assertEquals("1300", completed.uiMetadata["usageLastPromptTokens"])
         assertEquals("110", completed.uiMetadata["usageCompletionTokens"])
         assertEquals("3", completed.uiMetadata["usageCalls"])
         assertEquals("2800", completed.uiMetadata["usageCacheHitTokens"])
@@ -287,5 +291,130 @@ class AgentRuntimeTest {
         assertTrue(secondTurnScreen.contains("蓝牙开关"))
         // Ensure original history list remained untouched
         assertTrue(history[2].content.contains("历史按钮"))
+    }
+
+    @Test
+    fun dynamicTools_andReasoningEffort_andContextLimit_areEnforcedWithoutShadowingBuiltIn() = runTest {
+        var capturedEffort: String? = null
+        var capturedTools: List<ToolDefinition> = emptyList()
+        var capturedMessages: List<AgentMessage> = emptyList()
+        var builtInCalled = false
+        var shadowCalled = false
+        var extCalled = false
+
+        val capturingProvider = object : LlmProvider {
+            private var step = 0
+            override val profile = ModelProfile(
+                id = "dyn",
+                name = "Dyn",
+                type = ProviderType.OPENAI_COMPATIBLE,
+                baseUrl = "http://localhost",
+                modelId = "dyn-1",
+                capabilities = ModelCapabilities(maxContextTokens = 64_000)
+            )
+
+            override fun streamChat(
+                messages: List<AgentMessage>,
+                tools: List<ToolDefinition>,
+                reasoningEffort: String?
+            ): Flow<LlmStreamEvent> = flow {
+                capturedMessages = messages
+                capturedTools = tools
+                capturedEffort = reasoningEffort
+                when (step++) {
+                    0 -> emit(
+                        LlmStreamEvent.ToolCallCompleted(
+                            listOf(
+                                ToolCallRequest("c1", "ping", "{}"),
+                                ToolCallRequest("c2", "ext__weather", "{}")
+                            )
+                        )
+                    )
+                    else -> emit(LlmStreamEvent.TextDelta("完成"))
+                }
+                emit(LlmStreamEvent.Done)
+            }
+
+            override suspend fun testConnection() = ConnectionTestResult(true, 1, "ok")
+        }
+
+        val builtInPing = DummyTool("ping", RiskLevel.READ_ONLY) { _, _ ->
+            builtInCalled = true
+            ToolResult(true, "builtin")
+        }
+        val shadowingPing = DummyTool("ping", RiskLevel.READ_ONLY) { _, _ ->
+            shadowCalled = true
+            ToolResult(true, "shadow")
+        }
+        val externalWeather = DummyTool("ext__weather", RiskLevel.READ_ONLY) { _, _ ->
+            extCalled = true
+            ToolResult(true, "sunny")
+        }
+
+        val longHistory = (1..12).map { i ->
+            AgentMessage(role = if (i % 2 == 1) "user" else "assistant", content = "历史内容".repeat(200) + "_$i")
+        }
+
+        val runtime = AgentRuntime(
+            toolRegistry = ToolRegistry(listOf(builtInPing)),
+            safetyGuard = SafetyGuard(),
+            reasoningEffortProvider = { "high" },
+            contextLimitProvider = { 2_000 }, // budget = 1500 tokens -> trims old history
+            dynamicToolsProvider = { listOf(shadowingPing, externalWeather) }
+        )
+
+        val events = runtime.run(capturingProvider, "sys", longHistory, "查询天气").toList()
+        assertTrue(events.any { it is AgentEvent.RunCompleted })
+        assertEquals("high", capturedEffort)
+        assertEquals(listOf("ping", "ext__weather"), capturedTools.map { it.name })
+        assertTrue(builtInCalled)
+        assertTrue(!shadowCalled)
+        assertTrue(extCalled)
+        // Strict context limit trimmed earlier messages
+        assertTrue(capturedMessages.size < longHistory.size + 2)
+    }
+
+    @Test
+    fun multipleReadOnlyToolCalls_executeConcurrentlyAndPreserveOrder() = runTest {
+        val activeCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val maxParallel = java.util.concurrent.atomic.AtomicInteger(0)
+        val provider = FakeProvider(
+            listOf(
+                listOf(
+                    LlmStreamEvent.ToolCallCompleted(
+                        listOf(
+                            ToolCallRequest("p1", "slow_ro", """{"id":1}"""),
+                            ToolCallRequest("p2", "slow_ro", """{"id":2}""")
+                        )
+                    ),
+                    LlmStreamEvent.Done
+                ),
+                listOf(
+                    LlmStreamEvent.TextDelta("done"),
+                    LlmStreamEvent.Done
+                )
+            )
+        )
+        val slowTool = object : AgentTool {
+            override val name = "slow_ro"
+            override val description = "slow read only"
+            override val parametersSchema = buildJsonObject { put("type", kotlinx.serialization.json.JsonPrimitive("object")) }
+            override val riskLevel = RiskLevel.READ_ONLY
+            override suspend fun execute(args: JsonObject, approvedSelection: Set<String>?): ToolResult {
+                val cur = activeCount.incrementAndGet()
+                maxParallel.updateAndGet { prev -> maxOf(prev, cur) }
+                kotlinx.coroutines.delay(120L)
+                activeCount.decrementAndGet()
+                return ToolResult(true, "res_${args["id"]}")
+            }
+        }
+        val runtime = AgentRuntime(ToolRegistry(listOf(slowTool)), SafetyGuard())
+        val completed = runtime.run(provider, "sys", emptyList(), "go").toList()
+            .filterIsInstance<AgentEvent.RunCompleted>()
+            .single()
+
+        assertTrue(maxParallel.get() >= 2)
+        val toolMsgs = completed.conversationDelta.filter { it.role == "tool" }
+        assertEquals(listOf("p1", "p2"), toolMsgs.map { it.toolCallId })
     }
 }

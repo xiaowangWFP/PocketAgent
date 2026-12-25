@@ -2,5 +2,6 @@
 <paths>
     <external-path name="external_files" path="." />
     <external-files-path name="app_external_files" path="." />
+    <files-path name="app_chat_images" path="chat_images/" />
     <cache-path name="shared_cache" path="." />
 </paths>

@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.pocketagent.core.agent.ExecutionMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -27,7 +28,11 @@ data class AppSettingsSnapshot(
     val useDefaultSystemPrompt: Boolean = true,
     val customSystemPrompt: String = "",
     val maxAgentSteps: Int = AppSettingsPrefs.DEFAULT_MAX_AGENT_STEPS,
-    val themeMode: String = AppSettingsPrefs.THEME_SYSTEM
+    val themeMode: String = AppSettingsPrefs.THEME_SYSTEM,
+    val reasoningEffort: String = AppSettingsPrefs.REASONING_MEDIUM,
+    val contextLimitTokens: Int = AppSettingsPrefs.CONTEXT_LIMIT_AUTO,
+    val autoCompactThresholdPct: Int = AppSettingsPrefs.AUTO_COMPACT_MANUAL,
+    val executionMode: String = ExecutionMode.AUTO_DECIDE.key
 )
 
 class AppSettingsPrefs(private val context: Context) {
@@ -42,6 +47,10 @@ class AppSettingsPrefs(private val context: Context) {
     private val keyCustomSystemPrompt = stringPreferencesKey("custom_system_prompt")
     private val keyMaxAgentSteps = intPreferencesKey("max_agent_steps")
     private val keyThemeMode = stringPreferencesKey("theme_mode")
+    private val keyReasoningEffort = stringPreferencesKey("reasoning_effort")
+    private val keyContextLimitTokens = intPreferencesKey("context_limit_tokens")
+    private val keyAutoCompactThresholdPct = intPreferencesKey("auto_compact_threshold_pct")
+    private val keyExecutionMode = stringPreferencesKey("execution_mode")
 
     val settingsFlow: Flow<AppSettingsSnapshot> = context.appSettingsDataStore.data.map { prefs ->
         AppSettingsSnapshot(
@@ -55,7 +64,13 @@ class AppSettingsPrefs(private val context: Context) {
             customSystemPrompt = prefs[keyCustomSystemPrompt] ?: "",
             maxAgentSteps = (prefs[keyMaxAgentSteps] ?: DEFAULT_MAX_AGENT_STEPS)
                 .coerceAtLeast(MIN_MAX_AGENT_STEPS),
-            themeMode = normalizeThemeMode(prefs[keyThemeMode])
+            themeMode = normalizeThemeMode(prefs[keyThemeMode]),
+            reasoningEffort = normalizeReasoningEffort(prefs[keyReasoningEffort]),
+            contextLimitTokens = normalizeContextLimit(prefs[keyContextLimitTokens] ?: CONTEXT_LIMIT_AUTO),
+            autoCompactThresholdPct = normalizeAutoCompactThreshold(
+                prefs[keyAutoCompactThresholdPct] ?: AUTO_COMPACT_MANUAL
+            ),
+            executionMode = ExecutionMode.fromKey(prefs[keyExecutionMode]).key
         )
     }
 
@@ -134,11 +149,50 @@ class AppSettingsPrefs(private val context: Context) {
         context.appSettingsDataStore.edit { it[keyThemeMode] = normalized }
     }
 
+    suspend fun setReasoningEffort(effort: String) {
+        val normalized = normalizeReasoningEffort(effort)
+        context.appSettingsDataStore.edit { it[keyReasoningEffort] = normalized }
+    }
+
+    suspend fun setContextLimitTokens(tokens: Int) {
+        val normalized = normalizeContextLimit(tokens)
+        context.appSettingsDataStore.edit { it[keyContextLimitTokens] = normalized }
+    }
+
+    suspend fun setAutoCompactThresholdPct(pct: Int) {
+        val normalized = normalizeAutoCompactThreshold(pct)
+        context.appSettingsDataStore.edit { it[keyAutoCompactThresholdPct] = normalized }
+    }
+
+    suspend fun setExecutionMode(mode: ExecutionMode) {
+        context.appSettingsDataStore.edit { it[keyExecutionMode] = mode.key }
+    }
+
+    suspend fun setExecutionMode(modeKey: String) {
+        val mode = ExecutionMode.fromKey(modeKey)
+        context.appSettingsDataStore.edit { it[keyExecutionMode] = mode.key }
+    }
+
     private fun normalizeThemeMode(raw: String?): String = when (raw?.trim()?.lowercase()) {
         THEME_LIGHT -> THEME_LIGHT
         THEME_DARK -> THEME_DARK
         else -> THEME_SYSTEM
     }
+
+    private fun normalizeReasoningEffort(raw: String?): String = when (raw?.trim()?.lowercase()) {
+        REASONING_NONE -> REASONING_NONE
+        REASONING_LOW -> REASONING_LOW
+        REASONING_MEDIUM -> REASONING_MEDIUM
+        REASONING_HIGH -> REASONING_HIGH
+        REASONING_XHIGH -> REASONING_XHIGH
+        else -> REASONING_MEDIUM
+    }
+
+    private fun normalizeContextLimit(raw: Int): Int =
+        if (raw <= 0) CONTEXT_LIMIT_AUTO else raw.coerceAtLeast(MIN_CONTEXT_LIMIT_TOKENS)
+
+    private fun normalizeAutoCompactThreshold(raw: Int): Int =
+        if (raw <= 0) AUTO_COMPACT_MANUAL else raw.coerceIn(MIN_AUTO_COMPACT_PCT, MAX_AUTO_COMPACT_PCT)
 
     companion object {
         const val DEFAULT_MAX_AGENT_STEPS = 10
@@ -146,5 +200,15 @@ class AppSettingsPrefs(private val context: Context) {
         const val THEME_LIGHT = "light"
         const val THEME_DARK = "dark"
         const val THEME_SYSTEM = "system"
+        const val REASONING_NONE = "none"
+        const val REASONING_LOW = "low"
+        const val REASONING_MEDIUM = "medium"
+        const val REASONING_HIGH = "high"
+        const val REASONING_XHIGH = "xhigh"
+        const val CONTEXT_LIMIT_AUTO = 0
+        const val MIN_CONTEXT_LIMIT_TOKENS = 2_000
+        const val AUTO_COMPACT_MANUAL = 0
+        const val MIN_AUTO_COMPACT_PCT = 40
+        const val MAX_AUTO_COMPACT_PCT = 95
     }
 }

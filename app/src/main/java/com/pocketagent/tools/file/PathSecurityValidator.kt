@@ -8,9 +8,12 @@ import java.io.File
  */
 class PathSecurityValidator(
     allowedRootPath: String = "/storage/emulated/0",
-    private val additionalAllowedRoots: List<String> = emptyList()
+    private val additionalAllowedRoots: List<String> = emptyList(),
+    sandboxRootPath: String = "$allowedRootPath/Documents/PocketAgent/Sandbox",
+    private val allowHiddenDirsProvider: () -> Boolean = { false }
 ) {
     val allowedRootCanonical: String = normalizeSep(File(allowedRootPath).canonicalPath)
+    val sandboxRootCanonical: String = normalizeSep(File(sandboxRootPath).canonicalPath)
     private val extraRootsCanonical: List<String> = additionalAllowedRoots.map {
         normalizeSep(File(it).canonicalPath)
     }
@@ -55,6 +58,8 @@ class PathSecurityValidator(
             }
             lower == "weixin" || lower == "wechat" || lower == "微信" -> "$allowedRootCanonical/Download/WeiXin"
             lower == "dcim" -> "$allowedRootCanonical/DCIM"
+            lower == "sandbox" || lower == "沙箱" -> sandboxRootCanonical
+            lower.startsWith("sandbox/") -> "$sandboxRootCanonical/${trimmed.substringAfter('/')}"
             trimmed.startsWith("~/") -> "$allowedRootCanonical/${trimmed.removePrefix("~/")}"
             trimmed.startsWith("/sdcard/") -> "$allowedRootCanonical/${trimmed.removePrefix("/sdcard/")}"
             trimmed == "/sdcard" -> allowedRootCanonical
@@ -66,6 +71,13 @@ class PathSecurityValidator(
     fun validateReadPath(rawPath: String): Result<File> = validate(rawPath, forWrite = false)
 
     fun validateWritePath(rawPath: String): Result<File> = validate(rawPath, forWrite = true)
+
+    fun isInsideSandbox(rawPath: String): Boolean {
+        val expanded = expandShortcut(rawPath)
+        val canonical = runCatching { normalizeSep(File(expanded).canonicalPath) }
+            .getOrElse { return false }
+        return canonical == sandboxRootCanonical || canonical.startsWith("$sandboxRootCanonical/")
+    }
 
     private fun validate(rawPath: String, forWrite: Boolean): Result<File> {
         val expanded = expandShortcut(rawPath)
@@ -109,7 +121,15 @@ class PathSecurityValidator(
                 return Result.failure(SecurityException("安全拦截：禁止直接修改存储根目录"))
             }
             val segments = relative.split('/')
-            if (segments.any { it.startsWith('.') && it != ".nomedia" }) {
+            val forbiddenAppInternal = segments.any {
+                it.equals(".trash", ignoreCase = true) ||
+                    it.equals("shared_prefs", ignoreCase = true) ||
+                    it.equals("databases", ignoreCase = true)
+            }
+            if (forbiddenAppInternal) {
+                return Result.failure(SecurityException("安全拦截：禁止写入应用受保护内部目录 ($relative)"))
+            }
+            if (!allowHiddenDirsProvider() && segments.any { it.startsWith('.') && it != ".nomedia" }) {
                 return Result.failure(SecurityException("安全拦截：禁止写入隐藏系统目录 ($relative)"))
             }
         }

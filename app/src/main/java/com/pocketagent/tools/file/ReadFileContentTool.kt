@@ -29,7 +29,7 @@ class ReadFileContentTool(
     private val pdfBoxReady = AtomicBoolean(false)
 
     override val name = "read_file_content"
-    override val description = "读取手机文件文本内容（自动支持 TXT/MD/CSV/JSON/LOG/XML、PDF、DOCX、XLSX），支持 startOffset/maxChars 分页并自动缓存索引摘要。"
+    override val description = "读取手机文件文本内容（自动支持 TXT/MD/CSV/JSON/LOG/XML、PDF、DOCX、XLSX、PPTX、ZIP 列表或指定条目），支持 startOffset/maxChars 分页并自动缓存索引摘要。"
     override val riskLevel = RiskLevel.READ_ONLY
     override val parametersSchema: JsonObject = buildJsonObject {
         put("type", "object")
@@ -39,6 +39,10 @@ class ReadFileContentTool(
                 put("path", buildJsonObject {
                     put("type", "string")
                     put("description", "文件绝对路径")
+                })
+                put("zipEntry", buildJsonObject {
+                    put("type", "string")
+                    put("description", "可选：读取 .zip 压缩包内的指定条目路径（留空则列出包内文件清单）")
                 })
                 put("startOffset", buildJsonObject {
                     put("type", "integer")
@@ -80,6 +84,19 @@ class ReadFileContentTool(
                     "pdf" -> readPdf(file, maxTotalChars = 120_000)
                     "docx" -> file.inputStream().use { OfficeXmlParser.extractDocxText(it, maxChars = 80_000) } to "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
                     "xlsx" -> file.inputStream().use { OfficeXmlParser.extractXlsxText(it, maxChars = 80_000) } to "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                    "pptx" -> file.inputStream().use { OfficeXmlParser.extractPptxText(it, maxChars = 80_000) } to "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+                    "zip" -> {
+                        val zipEntry = args["zipEntry"]?.jsonPrimitive?.contentOrNull?.trim()
+                        if (!zipEntry.isNullOrEmpty()) {
+                            val entryText = file.inputStream().use { OfficeXmlParser.extractZipEntryText(it, zipEntry, maxChars = 80_000) }
+                                ?: return@withContext ToolResult(false, "ZIP 中未找到条目或路径不安全：$zipEntry")
+                            entryText to "application/zip"
+                        } else {
+                            val entries = file.inputStream().use { OfficeXmlParser.listZipEntries(it, maxEntries = 120) }
+                            val listing = if (entries.isEmpty()) "（压缩包为空）" else "ZIP 内共 ${entries.size} 项（传入 zipEntry 可直接读取文本/Office 条目）：\n" + entries.joinToString("\n") { "- $it" }
+                            listing to "application/zip"
+                        }
+                    }
                     "jpg", "jpeg", "png", "webp", "bmp", "heic" -> {
                         return@withContext ToolResult(false, "该文件是图片（.$ext），请改用 ocr_image 工具提取文字。")
                     }

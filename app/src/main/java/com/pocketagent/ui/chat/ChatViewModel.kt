@@ -12,15 +12,22 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.pocketagent.core.agent.AgentEvent
 import com.pocketagent.core.agent.ApprovalDecision
+import com.pocketagent.core.agent.ExecutionMode
 import com.pocketagent.core.agent.PendingApproval
+import com.pocketagent.core.agent.StoredHistoryItem
 import com.pocketagent.core.llm.AgentMessage
 import com.pocketagent.core.llm.ModelProfile
+import com.pocketagent.core.llm.OpenAiCompatibleProvider
+import com.pocketagent.core.llm.ProviderType
 import com.pocketagent.core.llm.ToolCallRequest
 import com.pocketagent.core.llm.ToolStepRecord
 import com.pocketagent.data.db.ChatMessageEntity
 import com.pocketagent.data.db.ChatSessionEntity
+import com.pocketagent.data.prefs.AppSettingsSnapshot
 import com.pocketagent.di.AppContainer
 import com.pocketagent.service.AgentForegroundService
+import com.pocketagent.tools.browser.MiniBrowserEngine
+import com.pocketagent.tools.browser.MiniBrowserState
 import com.pocketagent.tools.phoneuse.AgentAccessibilityService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -33,7 +40,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 import java.util.UUID
@@ -45,6 +56,7 @@ data class ChatUiMessage(
     val reasoning: String = "",
     val toolSteps: List<ToolStepRecord> = emptyList(),
     val uiMeta: Map<String, String> = emptyMap(),
+    val imagePaths: List<String> = emptyList(),
     val isStreaming: Boolean = false
 )
 
@@ -52,7 +64,9 @@ data class ChatUiState(
     val currentSessionId: String? = null,
     val messages: List<ChatUiMessage> = emptyList(),
     val inputText: String = "",
+    val pendingImages: List<String> = emptyList(),
     val isRunning: Boolean = false,
+    val isCompacting: Boolean = false,
     val activeToolHint: String? = null,
     val statusBanner: String? = null,
     val hasAllFilesAccess: Boolean = false
@@ -75,6 +89,18 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val pendingApproval: StateFlow<PendingApproval?> = container.safetyGuard.pendingApproval
+
+    val settings: StateFlow<AppSettingsSnapshot> = container.settingsPrefs.settingsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), AppSettingsSnapshot())
+
+    val miniBrowserEngine: MiniBrowserEngine = container.miniBrowserEngine
+
+    val miniBrowserState: StateFlow<MiniBrowserState> = container.miniBrowserEngine.state
+
+    val speakingMessageId: StateFlow<String?> = container.ttsSpeaker.speakingId
+
+    val sandboxPath: String
+        get() = container.pathValidator.sandboxRootCanonical
 
     private var runJob: Job? = null
     private var messageObserverJob: Job? = null
@@ -123,6 +149,172 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
+    fun setReasoningEffort(effort: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            container.settingsPrefs.setReasoningEffort(effort)
+        }
+    }
+
+    fun setContextLimitTokens(tokens: Int) {
+        viewModelScope.launch(Dispatchers.IO) {
+            container.settingsPrefs.setContextLimitTokens(tokens)
+        }
+    }
+
+    fun setAutoCompactThresholdPct(pct: Int) {
+        viewModelScope.launch(Dispatchers.IO) {
+            container.settingsPrefs.setAutoCompactThresholdPct(pct)
+        }
+    }
+
+    fun setExecutionMode(mode: ExecutionMode) {
+        viewModelScope.launch(Dispatchers.IO) {
+            container.settingsPrefs.setExecutionMode(mode)
+        }
+    }
+
+    fun attachImageUris(context: Context, uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val existing = _uiState.value.pendingImages
+            val slots = (ImageAttachmentHelper.MAX_IMAGES_PER_MESSAGE - existing.size).coerceAtLeast(0)
+            if (slots == 0) {
+                withContext(Dispatchers.Main) {
+                    _uiState.value = _uiState.value.copy(
+                        statusBanner = "单条消息最多附加 ${ImageAttachmentHelper.MAX_IMAGES_PER_MESSAGE} 张图片。"
+                    )
+                }
+                return@launch
+            }
+            val added = uris.take(slots).mapNotNull { uri ->
+                ImageAttachmentHelper.copyUriToPersistentImage(context, uri)?.absolutePath
+            }
+            withContext(Dispatchers.Main) {
+                if (added.isNotEmpty()) {
+                    _uiState.value = _uiState.value.copy(
+                        pendingImages = (_uiState.value.pendingImages + added).distinct()
+                            .take(ImageAttachmentHelper.MAX_IMAGES_PER_MESSAGE),
+                        statusBanner = null
+                    )
+                } else {
+                    _uiState.value = _uiState.value.copy(statusBanner = "未能读取所选图片，请重试。")
+                }
+            }
+        }
+    }
+
+    fun attachCapturedImageFile(file: File) {
+        if (!file.exists() || file.length() == 0L) return
+        val current = _uiState.value.pendingImages
+        if (current.size >= ImageAttachmentHelper.MAX_IMAGES_PER_MESSAGE) {
+            _uiState.value = _uiState.value.copy(
+                statusBanner = "单条消息最多附加 ${ImageAttachmentHelper.MAX_IMAGES_PER_MESSAGE} 张图片。"
+            )
+            return
+        }
+        _uiState.value = _uiState.value.copy(
+            pendingImages = (current + file.absolutePath).distinct()
+                .take(ImageAttachmentHelper.MAX_IMAGES_PER_MESSAGE),
+            statusBanner = null
+        )
+    }
+
+    fun removePendingImage(path: String) {
+        _uiState.value = _uiState.value.copy(
+            pendingImages = _uiState.value.pendingImages.filterNot { it == path }
+        )
+    }
+
+    fun compactCurrentSession(manual: Boolean = true) {
+        if (_uiState.value.isRunning || _uiState.value.isCompacting) return
+        val sessionId = _uiState.value.currentSessionId
+        if (sessionId.isNullOrBlank()) {
+            if (manual) {
+                _uiState.value = _uiState.value.copy(statusBanner = "当前没有可压缩的对话。")
+            }
+            return
+        }
+        _uiState.value = _uiState.value.copy(isCompacting = true, statusBanner = "正在总结压缩历史上下文…")
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val profile = container.modelRouter.getActiveProfile()
+                if (profile == null) {
+                    withContext(Dispatchers.Main) {
+                        _uiState.value = _uiState.value.copy(
+                            isCompacting = false,
+                            statusBanner = "请先在「设置」中配置可用模型。"
+                        )
+                    }
+                    return@launch
+                }
+                val priorEntities = container.database.chatDao().getMessagesSync(sessionId)
+                val storedItems = priorEntities.map { it.toStoredHistoryItem(emptyList()) }
+                val provider = container.modelRouter.createProvider(profile)
+                val res = container.contextCompactor.compact(provider, storedItems)
+                res.fold(
+                    onSuccess = { compacted ->
+                        val summaryMsgId = "msg_cmp_${UUID.randomUUID().toString().take(8)}"
+                        val savedTokens = (compacted.estimatedTokensBefore - compacted.estimatedTokensAfter).coerceAtLeast(0)
+                        val meta = mapOf(
+                            "isCompactionSummary" to "true",
+                            "compactedMessageIds" to json.encodeToString(compacted.compactedIds),
+                            "compactedCount" to compacted.compactedIds.size.toString(),
+                            "savedTokens" to savedTokens.toString(),
+                            "usagePromptTokens" to compacted.estimatedTokensAfter.toString(),
+                            "usageLastPromptTokens" to compacted.estimatedTokensAfter.toString(),
+                            "usageCompletionTokens" to "0",
+                            "usageCalls" to "1"
+                        )
+                        container.database.chatDao().insertMessage(
+                            ChatMessageEntity(
+                                id = summaryMsgId,
+                                sessionId = sessionId,
+                                role = "assistant",
+                                content = compacted.summaryText,
+                                uiMetaJson = json.encodeToString(meta),
+                                createdAt = System.currentTimeMillis()
+                            )
+                        )
+                        withContext(Dispatchers.Main) {
+                            ensureMessageObserver(sessionId)
+                            _uiState.value = _uiState.value.copy(
+                                isCompacting = false,
+                                statusBanner = "已压缩 ${compacted.compactedIds.size} 条历史消息，节省约 ${formatCompactTokens(savedTokens)} Tokens。"
+                            )
+                        }
+                    },
+                    onFailure = { err ->
+                        withContext(Dispatchers.Main) {
+                            _uiState.value = _uiState.value.copy(
+                                isCompacting = false,
+                                statusBanner = err.message ?: "上下文压缩失败。"
+                            )
+                        }
+                    }
+                )
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    _uiState.value = _uiState.value.copy(
+                        isCompacting = false,
+                        statusBanner = "上下文压缩异常：${e.message}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun openMiniBrowser(url: String? = null) {
+        container.miniBrowserEngine.showOverlay(url)
+    }
+
+    fun hideMiniBrowser() {
+        container.miniBrowserEngine.hideOverlay()
+    }
+
+    fun toggleSpeakMessage(messageId: String, text: String) {
+        container.ttsSpeaker.toggle(messageId, text)
+    }
+
     suspend fun fetchModelsForProfile(profile: ModelProfile, forceRefresh: Boolean = false): Result<List<String>> {
         return container.modelRouter.fetchModels(profile, forceRefresh = forceRefresh)
     }
@@ -166,8 +358,17 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun sendMessage(overrideText: String? = null) {
-        val text = (overrideText ?: _uiState.value.inputText).trim()
-        if (text.isEmpty() || _uiState.value.isRunning) return
+        val rawText = (overrideText ?: _uiState.value.inputText).trim()
+        val attachedImages = if (overrideText == null) _uiState.value.pendingImages else emptyList()
+
+        if (overrideText == null && attachedImages.isEmpty() && rawText.equals("/compact", ignoreCase = true)) {
+            _uiState.value = _uiState.value.copy(inputText = "")
+            compactCurrentSession(manual = true)
+            return
+        }
+
+        if ((rawText.isEmpty() && attachedImages.isEmpty()) || _uiState.value.isRunning || _uiState.value.isCompacting) return
+        val text = if (rawText.isEmpty()) "请分析这张图片" else rawText
 
         // Mark running immediately before any suspend/DB write to prevent init/observer races
         hasHandledInitialSession = true
@@ -175,7 +376,12 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
         val userMsgId = "msg_${UUID.randomUUID().toString().take(8)}"
         val assistantMsgId = "msg_${UUID.randomUUID().toString().take(8)}"
         val existingSessionId = _uiState.value.currentSessionId
-        val uiUser = ChatUiMessage(id = userMsgId, role = "user", content = text)
+        val uiUser = ChatUiMessage(
+            id = userMsgId,
+            role = "user",
+            content = text,
+            imagePaths = attachedImages
+        )
         val uiAssistantPlaceholder = ChatUiMessage(
             id = assistantMsgId,
             role = "assistant",
@@ -184,6 +390,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
         )
         _uiState.value = _uiState.value.copy(
             inputText = if (overrideText == null) "" else _uiState.value.inputText,
+            pendingImages = if (overrideText == null) emptyList() else _uiState.value.pendingImages,
             isRunning = true,
             activeToolHint = "思考中…",
             statusBanner = null,
@@ -208,10 +415,13 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
             val sessionId = existingSessionId ?: createSessionInDb(text)
             _uiState.value = _uiState.value.copy(currentSessionId = sessionId)
 
-            val priorEntities = withContext(Dispatchers.IO) {
+            var priorEntities = withContext(Dispatchers.IO) {
                 container.database.chatDao().getMessagesSync(sessionId)
             }
-            val historyAgentMessages = priorEntities.map { it.toAgentMessage() }
+
+            val userMetaJson = if (attachedImages.isNotEmpty()) {
+                json.encodeToString(mapOf("imagePaths" to json.encodeToString(attachedImages)))
+            } else null
 
             withContext(Dispatchers.IO) {
                 container.database.chatDao().insertMessage(
@@ -220,6 +430,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                         sessionId = sessionId,
                         role = "user",
                         content = text,
+                        uiMetaJson = userMetaJson,
                         createdAt = now
                     )
                 )
@@ -241,15 +452,127 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                 phoneUseEnabled = phoneUseActive,
                 accessibilityConnected = AgentAccessibilityService.isRunning(),
                 useDefaultPrompt = settingsSnap.useDefaultSystemPrompt,
-                customPrompt = settingsSnap.customSystemPrompt
+                customPrompt = settingsSnap.customSystemPrompt,
+                enabledSkills = container.pluginManager.enabledSkills(),
+                userQueryHint = text,
+                executionMode = ExecutionMode.fromKey(settingsSnap.executionMode),
+                sandboxPath = container.pathValidator.sandboxRootCanonical
             )
             val (effectiveProfile, routingNotice) = withContext(Dispatchers.IO) {
                 container.modelRouter.resolveProfileForPrompt(text, profile)
             }
-            if (routingNotice != null) {
-                _uiState.value = _uiState.value.copy(statusBanner = routingNotice)
-            }
             val provider = container.modelRouter.createProvider(effectiveProfile)
+
+            // User-configured auto-compaction before running the new turn
+            var effectiveHistory = withContext(Dispatchers.IO) {
+                val baseItems = priorEntities.map { it.toStoredHistoryItem(emptyList()) }
+                val baseEffective = container.contextCompactor.buildEffectiveHistory(baseItems)
+                val threshold = settingsSnap.autoCompactThresholdPct
+                if (threshold > 0 && baseItems.size >= 3) {
+                    val effectiveLimit = if (settingsSnap.contextLimitTokens > 0) {
+                        settingsSnap.contextLimitTokens.coerceAtLeast(2_000)
+                    } else {
+                        effectiveProfile.capabilities.maxContextTokens
+                    }
+                    val lastPromptFromMeta = priorEntities.lastOrNull { e ->
+                        e.role == "assistant" && !e.uiMetaJson.isNullOrBlank()
+                    }?.let { e ->
+                        val m = parseUiMeta(e.uiMetaJson)
+                        m["usageLastPromptTokens"]?.toIntOrNull()?.takeIf { it > 0 }
+                            ?: m["usagePromptTokens"]?.toIntOrNull()?.takeIf { it > 0 }
+                    } ?: 0
+                    val estHistoryTokens = baseEffective.sumOf { container.contextTrimmer.estimateMessageTokens(it) }
+                    val usedEstimate = maxOf(lastPromptFromMeta, estHistoryTokens)
+                    val pct = if (effectiveLimit > 0) (usedEstimate * 100) / effectiveLimit else 0
+                    if (pct >= threshold && container.contextCompactor.planCompaction(baseItems) != null) {
+                        withContext(Dispatchers.Main) {
+                            _uiState.value = _uiState.value.copy(
+                                activeToolHint = "上下文已达 ${pct}%（阈值 ${threshold}%），正在自动压缩前文…"
+                            )
+                        }
+                        val compactedRes = container.contextCompactor.compact(provider, baseItems)
+                        compactedRes.getOrNull()?.let { compacted ->
+                            val savedTokens = (compacted.estimatedTokensBefore - compacted.estimatedTokensAfter).coerceAtLeast(0)
+                            val cmpMeta = mapOf(
+                                "isCompactionSummary" to "true",
+                                "compactedMessageIds" to json.encodeToString(compacted.compactedIds),
+                                "compactedCount" to compacted.compactedIds.size.toString(),
+                                "savedTokens" to savedTokens.toString(),
+                                "usagePromptTokens" to compacted.estimatedTokensAfter.toString(),
+                                "usageLastPromptTokens" to compacted.estimatedTokensAfter.toString(),
+                                "usageCalls" to "1"
+                            )
+                            container.database.chatDao().insertMessage(
+                                ChatMessageEntity(
+                                    id = "msg_cmp_${UUID.randomUUID().toString().take(8)}",
+                                    sessionId = sessionId,
+                                    role = "assistant",
+                                    content = compacted.summaryText,
+                                    uiMetaJson = json.encodeToString(cmpMeta),
+                                    createdAt = now - 1L
+                                )
+                            )
+                            priorEntities = container.database.chatDao().getMessagesSync(sessionId)
+                                .filterNot { it.id == userMsgId }
+                            val refreshedItems = priorEntities.map { it.toStoredHistoryItem(emptyList()) }
+                            return@withContext container.contextCompactor.buildEffectiveHistory(refreshedItems)
+                        }
+                    }
+                }
+                baseEffective
+            }
+
+            // Direct Vision encoding or graceful offline OCR fallback for text-only models
+            val canSendVision = effectiveProfile.type == ProviderType.OPENAI_COMPATIBLE && (
+                effectiveProfile.capabilities.supportsVision ||
+                    OpenAiCompatibleProvider.isLikelyVisionModel(effectiveProfile.modelId)
+                )
+            var effectiveUserInput = text
+            var userImagesB64: List<String>? = null
+            var bannerMessage = routingNotice
+
+            if (canSendVision) {
+                val encodedPair = withContext(Dispatchers.IO) {
+                    val currentB64 = attachedImages.mapNotNull { path ->
+                        ImageAttachmentHelper.encodeFileToBase64Jpeg(File(path))
+                    }
+                    // Include images from up to the latest 2 historical image turns
+                    val recentImageIds = priorEntities
+                        .filter { it.role == "user" && parseImagePaths(parseUiMeta(it.uiMetaJson)).isNotEmpty() }
+                        .takeLast(2)
+                        .map { it.id }
+                        .toSet()
+                    val histWithImages = if (recentImageIds.isNotEmpty()) {
+                        val enriched = priorEntities.map { entity ->
+                            val b64s = if (entity.id in recentImageIds) {
+                                parseImagePaths(parseUiMeta(entity.uiMetaJson))
+                                    .mapNotNull { ImageAttachmentHelper.encodeFileToBase64Jpeg(File(it)) }
+                            } else emptyList()
+                            entity.toStoredHistoryItem(b64s)
+                        }
+                        container.contextCompactor.buildEffectiveHistory(enriched)
+                    } else {
+                        effectiveHistory
+                    }
+                    currentB64 to histWithImages
+                }
+                userImagesB64 = encodedPair.first.takeIf { it.isNotEmpty() }
+                effectiveHistory = encodedPair.second
+            } else if (attachedImages.isNotEmpty()) {
+                val ocrFallback = withContext(Dispatchers.IO) {
+                    attachedImages.mapIndexed { idx, path ->
+                        val res = container.offlineOcrEngine.recognizeFile(File(path))
+                        val snippet = res.getOrNull().orEmpty().trim().take(1_500)
+                        "图片${idx + 1} (${path}): ${snippet.ifBlank { "未识别到文字" }}"
+                    }.joinToString("\n")
+                }
+                effectiveUserInput = "$text\n\n[附带图片（当前模型未开启视觉，以下为端侧离线 OCR 识别结果）]\n$ocrFallback"
+                bannerMessage = "当前模型未启用视觉，已改用离线 OCR 提取文字（如模型支持看图，请在设置开启「支持视觉」）。"
+            }
+
+            if (bannerMessage != null) {
+                _uiState.value = _uiState.value.copy(statusBanner = bannerMessage)
+            }
 
             val textBuf = StringBuilder()
             val reasoningBuf = StringBuilder()
@@ -276,8 +599,9 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                 container.agentRuntime.run(
                     provider = provider,
                     systemPrompt = systemPrompt,
-                    historyMessages = historyAgentMessages,
-                    userInput = text
+                    historyMessages = effectiveHistory,
+                    userInput = effectiveUserInput,
+                    userImageBase64List = userImagesB64
                 ).collect { event ->
                     when (event) {
                         is AgentEvent.AssistantReasoningDelta -> {
@@ -290,7 +614,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                             updateStreamingMessage(assistantMsgId, textBuf.toString(), reasoningBuf.toString(), toolSteps, uiMeta, true)
                         }
                         is AgentEvent.ToolStarted -> {
-                            val hint = "正在执行 ${event.toolName}…"
+                            val hint = friendlyToolHint(event.toolName)
                             _uiState.value = _uiState.value.copy(activeToolHint = hint)
                             AgentForegroundService.update(container.appContext, hint)
                             if (phoneUseActive) {
@@ -301,6 +625,9 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                             toolSteps += event.record
                             uiMeta.putAll(event.uiMetadata)
                             _uiState.value = _uiState.value.copy(activeToolHint = "整理结果中…")
+                            if (phoneUseActive) {
+                                container.floatingOverlayManager.updateStatus("整理结果中…")
+                            }
                             updateStreamingMessage(assistantMsgId, textBuf.toString(), reasoningBuf.toString(), toolSteps, uiMeta, true)
                         }
                         is AgentEvent.RunCompleted -> {
@@ -548,6 +875,30 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
         id
     }
 
+    private fun friendlyToolHint(toolName: String): String = when (toolName) {
+        "web_browser" -> "正在用浏览器查资料…"
+        "device_control" -> "正在调节手机系统…"
+        "app_manager" -> "正在调度手机应用…"
+        "media_store" -> "正在检索相册与媒体…"
+        "local_shell" -> "正在运行终端命令…"
+        "list_directory", "search_files", "read_file_content" -> "正在翻看本地文件…"
+        "file_organize", "edit_text_file", "export_document" -> "正在整理编辑文档…"
+        "phone_get_screen" -> "正在观察当前屏幕…"
+        "phone_action" -> "正在操作当前界面…"
+        "ocr_image" -> "正在识别图片文字…"
+        "system_calendar_alarm" -> "正在处理日历与闹钟…"
+        "search_contacts" -> "正在查找联系人…"
+        "read_notifications" -> "正在查看通知摘要…"
+        "scheduled_task" -> "正在设置定时任务…"
+        "transcribe_audio" -> "正在转写音频内容…"
+        "calculate_data" -> "正在精确计算数据…"
+        "save_memory" -> "正在整理长期记忆…"
+        "manage_plan" -> "正在更新任务清单…"
+        "system_action" -> "正在执行系统快捷操作…"
+        "app_control" -> "正在调整应用配置…"
+        else -> "正在执行 $toolName…"
+    }
+
     private fun updateStreamingMessage(
         messageId: String,
         content: String,
@@ -577,18 +928,40 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                 (content.isNotBlank() || !toolStepsJson.isNullOrBlank() || !uiMetaJson.isNullOrBlank())
             )
 
+    private fun parseUiMeta(raw: String?): Map<String, String> {
+        if (raw.isNullOrBlank()) return emptyMap()
+        return runCatching {
+            json.decodeFromString<Map<String, String>>(raw)
+        }.getOrNull() ?: runCatching {
+            val obj = json.parseToJsonElement(raw) as? JsonObject
+            obj?.mapValues { (_, v) -> v.jsonPrimitive.content }
+        }.getOrNull().orEmpty()
+    }
+
+    private fun parseImagePaths(meta: Map<String, String>): List<String> {
+        val raw = meta["imagePaths"] ?: return emptyList()
+        return runCatching {
+            (json.parseToJsonElement(raw) as? JsonArray)
+                ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.takeIf { p -> p.isNotBlank() } }
+                .orEmpty()
+        }.getOrDefault(emptyList())
+    }
+
+    private fun parseCompactedIds(meta: Map<String, String>): Set<String> {
+        val raw = meta["compactedMessageIds"] ?: return emptySet()
+        return runCatching {
+            (json.parseToJsonElement(raw) as? JsonArray)
+                ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+                ?.toSet()
+                .orEmpty()
+        }.getOrDefault(emptySet())
+    }
+
     private fun ChatMessageEntity.toUiMessage(): ChatUiMessage {
         val steps = toolStepsJson?.let {
             runCatching { json.decodeFromString<List<ToolStepRecord>>(it) }.getOrNull()
         }.orEmpty()
-        val meta = uiMetaJson?.let {
-            runCatching {
-                json.decodeFromString<Map<String, String>>(it)
-            }.getOrNull() ?: runCatching {
-                val obj = json.parseToJsonElement(it) as? JsonObject
-                obj?.mapValues { (_, v) -> v.jsonPrimitive.content }
-            }.getOrNull()
-        }.orEmpty()
+        val meta = parseUiMeta(uiMetaJson)
         return ChatUiMessage(
             id = id,
             role = role,
@@ -596,20 +969,30 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
             reasoning = reasoningContent.orEmpty(),
             toolSteps = steps,
             uiMeta = meta,
+            imagePaths = parseImagePaths(meta),
             isStreaming = false
         )
     }
 
-    private fun ChatMessageEntity.toAgentMessage(): AgentMessage {
+    private fun ChatMessageEntity.toStoredHistoryItem(imageBase64List: List<String>): StoredHistoryItem {
         val parsedCalls = toolCallsJson?.let {
             runCatching { json.decodeFromString<List<ToolCallRequest>>(it) }.getOrNull()
         }
-        return AgentMessage(
-            role = role,
-            content = content,
-            toolCalls = parsedCalls,
-            toolCallId = toolCallId,
-            toolName = toolName
+        val meta = parseUiMeta(uiMetaJson)
+        val isSummary = meta["isCompactionSummary"] == "true"
+        val compactedIds = if (isSummary) parseCompactedIds(meta) else emptySet()
+        return StoredHistoryItem(
+            id = id,
+            message = AgentMessage(
+                role = role,
+                content = content,
+                toolCalls = parsedCalls,
+                toolCallId = toolCallId,
+                toolName = toolName,
+                imageBase64List = imageBase64List.takeIf { it.isNotEmpty() }
+            ),
+            isCompactionSummary = isSummary,
+            compactedMessageIds = compactedIds
         )
     }
 

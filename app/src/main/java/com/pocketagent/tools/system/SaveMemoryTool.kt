@@ -1,6 +1,7 @@
 package com.pocketagent.tools.system
 
 import com.pocketagent.core.agent.DiffPreview
+import com.pocketagent.core.agent.MemoryRetriever
 import com.pocketagent.core.agent.RiskLevel
 import com.pocketagent.data.db.UserMemoryDao
 import com.pocketagent.data.db.UserMemoryEntity
@@ -34,7 +35,7 @@ class SaveMemoryTool(
     constructor(dao: UserMemoryDao) : this(RoomMemoryStore(dao))
 
     override val name = "save_memory"
-    override val description = "保存或删除用户的长期习惯与归档规则记忆（如“电子发票统一放到 Documents/发票/”）。当用户明确表达长期偏好或规则时调用。"
+    override val description = "保存、按相关性检索或删除用户的长期习惯与归档规则记忆（如“电子发票统一放到 Documents/发票/”）。"
     override val riskLevel = RiskLevel.SAFE_WRITE
     override val parametersSchema: JsonObject = buildJsonObject {
         put("type", "object")
@@ -45,9 +46,10 @@ class SaveMemoryTool(
                     put("type", "string")
                     put("enum", buildJsonArray {
                         add(JsonPrimitive("SAVE"))
+                        add(JsonPrimitive("SEARCH"))
                         add(JsonPrimitive("DELETE"))
                     })
-                    put("description", "操作类型：SAVE（默认）保存或更新，DELETE 删除")
+                    put("description", "操作类型：SAVE（默认）保存或更新、SEARCH 按关键词召回全部历史记忆、DELETE 删除")
                 })
                 put("category", buildJsonObject {
                     put("type", "string")
@@ -65,6 +67,13 @@ class SaveMemoryTool(
             }
         )
         put("required", buildJsonArray { add(JsonPrimitive("content")) })
+    }
+
+    override fun evaluateRiskLevel(args: JsonObject): RiskLevel {
+        return when (args["action"]?.jsonPrimitive?.contentOrNull?.uppercase()?.trim()) {
+            "SEARCH" -> RiskLevel.READ_ONLY
+            else -> RiskLevel.SAFE_WRITE
+        }
     }
 
     override fun buildApprovalPreview(args: JsonObject): List<DiffPreview> {
@@ -96,34 +105,60 @@ class SaveMemoryTool(
         val now = System.currentTimeMillis()
         val existing = store.getAll()
 
-        return if (action == "DELETE") {
-            val matched = existing.filter {
-                it.id == content || it.content.contains(content, ignoreCase = true)
+        return when (action) {
+            "SEARCH" -> {
+                val queryTokens = MemoryRetriever.extractTokens(content)
+                val ranked = existing
+                    .map { it to MemoryRetriever.score(it, queryTokens) }
+                    .filter { it.second > 0.0 || it.first.content.contains(content, ignoreCase = true) }
+                    .sortedWith(compareByDescending<Pair<UserMemoryEntity, Double>> { it.second }.thenByDescending { it.first.updatedAt })
+                    .take(15)
+                if (ranked.isEmpty()) {
+                    ToolResult(true, "未检索到与「$content」相关的记忆（当前共 ${existing.size} 条记忆）。")
+                } else {
+                    val lines = ranked.joinToString("\n") { (m, _) -> "- [${m.id}][${m.category}] ${m.content}" }
+                    ToolResult(true, "检索到 ${ranked.size} 条相关记忆：\n$lines")
+                }
             }
-            if (matched.isEmpty()) {
-                return ToolResult(false, "未找到匹配的记忆：$content")
+            "DELETE" -> {
+                val matched = existing.filter {
+                    it.id == content || it.content.contains(content, ignoreCase = true)
+                }
+                if (matched.isEmpty()) {
+                    return ToolResult(false, "未找到匹配的记忆：$content")
+                }
+                for (item in matched) {
+                    store.deleteById(item.id)
+                }
+                ToolResult(true, "已删除 ${matched.size} 条匹配记忆。")
             }
-            for (item in matched) {
-                store.deleteById(item.id)
-            }
-            ToolResult(true, "已删除 ${matched.size} 条匹配记忆。")
-        } else {
-            val duplicate = existing.firstOrNull {
-                it.category.equals(category, ignoreCase = true) &&
-                    it.content.trim().equals(content, ignoreCase = true)
-            }
-            if (duplicate != null) {
-                store.upsert(duplicate.copy(updatedAt = now))
-                ToolResult(true, "该记忆已存在，已刷新更新时间：[${duplicate.category}] ${duplicate.content}")
-            } else {
-                val entity = UserMemoryEntity(
-                    id = "mem_${UUID.randomUUID().toString().take(8)}",
-                    category = category,
-                    content = content,
-                    updatedAt = now
-                )
-                store.upsert(entity)
-                ToolResult(true, "已保存长期记忆：[${entity.category}] ${entity.content}")
+            else -> {
+                val exact = existing.firstOrNull {
+                    it.category.equals(category, ignoreCase = true) &&
+                        it.content.trim().equals(content, ignoreCase = true)
+                }
+                if (exact != null) {
+                    store.upsert(exact.copy(updatedAt = now))
+                    ToolResult(true, "该记忆已存在，已刷新更新时间：[${exact.category}] ${exact.content}")
+                } else {
+                    val duplicate = existing.firstOrNull {
+                        it.category.equals(category, ignoreCase = true) &&
+                            MemoryRetriever.isNearDuplicate(it.content, content)
+                    }
+                    if (duplicate != null) {
+                        store.upsert(duplicate.copy(content = content, updatedAt = now))
+                        ToolResult(true, "检测到相近记忆，已合并更新：[${duplicate.category}] $content")
+                    } else {
+                        val entity = UserMemoryEntity(
+                            id = "mem_${UUID.randomUUID().toString().take(8)}",
+                            category = category,
+                            content = content,
+                            updatedAt = now
+                        )
+                        store.upsert(entity)
+                        ToolResult(true, "已保存长期记忆：[${entity.category}] ${entity.content}")
+                    }
+                }
             }
         }
     }

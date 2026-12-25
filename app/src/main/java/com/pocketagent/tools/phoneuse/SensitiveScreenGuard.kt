@@ -36,15 +36,16 @@ class SensitiveScreenGuard {
         targetNode: CompressedUiNode?,
         currentPackage: String?,
         inputText: String? = null,
-        customBlockedPackages: Set<String> = emptySet()
+        customBlockedPackages: Set<String> = emptySet(),
+        allowPasswordInput: Boolean = false
     ): ActionRiskAssessment {
         val normalizedAction = action.trim().lowercase()
 
-        // 1. Absolute red line: never touch password inputs
-        if (targetNode?.isPassword == true) {
+        // 1. Password inputs are blocked unless user explicitly unlocked PASSWORD_AUTH in mode 4
+        if (targetNode?.isPassword == true && !allowPasswordInput) {
             return ActionRiskAssessment(
                 ActionRiskLevel.HARD_BLOCK,
-                "安全红线：禁止 Agent 读取或填写密码框，请人工接管。"
+                "隐私护盾已屏蔽密码框：如需填写密码，请切换到「4 档 · 无限制执行」并在提示词中明确提及「密码」。"
             )
         }
 

@@ -1,6 +1,9 @@
 package com.pocketagent.tools.phoneuse
 
+import com.pocketagent.core.agent.PrivacyScope
+import com.pocketagent.core.agent.PrivacyShield
 import com.pocketagent.core.agent.RiskLevel
+import com.pocketagent.core.agent.currentPrivacyGrant
 import com.pocketagent.core.llm.ModelRouter
 import com.pocketagent.tools.AgentTool
 import com.pocketagent.tools.ToolResult
@@ -49,11 +52,28 @@ class PhoneGetScreenTool(
                 "无障碍服务未开启。请引导用户前往「设置 → 实验室 · Phone Use → 开启无障碍服务」。"
             )
 
+        val grant = currentPrivacyGrant()
+        val allowPassword = grant.isScopeUnblocked(PrivacyScope.PASSWORD_AUTH)
         val snapshot = service.captureScreenSnapshot()
-        val sb = StringBuilder(UiTreeCompressor.formatForLlm(snapshot, includeBounds = includeBounds))
+
+        if (PrivacyShield.isPasswordOrAuthPackage(snapshot.packageName) && !allowPassword) {
+            return ToolResult(
+                true,
+                "[隐私护盾] 当前处于密码管理器/验证器界面（${snapshot.packageName}），已对 Agent 遮蔽。" +
+                    "如需读取，请切换到「4 档 · 无限制执行」并在提示词中明确提及「密码」或「验证器」。"
+            )
+        }
+
+        val sb = StringBuilder(
+            UiTreeCompressor.formatForLlm(
+                snapshot,
+                includeBounds = includeBounds,
+                maskPasswordLabels = !allowPassword
+            )
+        )
 
         val needsVision = useVision || snapshot.nodes.isEmpty()
-        if (needsVision && !snapshot.hasPasswordField) {
+        if (needsVision && (!snapshot.hasPasswordField || allowPassword)) {
             val activeProfile = modelRouter.getActiveProfile()
             if (activeProfile != null && activeProfile.capabilities.supportsVision) {
                 val screenshotRes = service.takeScreenshotBase64Jpeg()
@@ -86,6 +106,7 @@ class PhoneGetScreenTool(
             }
         }
 
-        return ToolResult(true, sb.toString().trimEnd())
+        val finalOutput = PrivacyShield.redactSensitiveText(sb.toString().trimEnd(), grant).text
+        return ToolResult(true, finalOutput)
     }
 }

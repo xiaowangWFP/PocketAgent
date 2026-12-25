@@ -1,5 +1,7 @@
 package com.pocketagent.core.agent
 
+import com.pocketagent.core.plugin.SkillActivationMode
+import com.pocketagent.core.plugin.SkillPlugin
 import com.pocketagent.data.db.UserMemoryEntity
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
@@ -13,24 +15,61 @@ class SystemPromptBuilder {
         accessibilityConnected: Boolean = false,
         useDefaultPrompt: Boolean = true,
         customPrompt: String = "",
-        now: ZonedDateTime = ZonedDateTime.now()
+        now: ZonedDateTime = ZonedDateTime.now(),
+        enabledSkills: List<SkillPlugin> = emptyList(),
+        userQueryHint: String = "",
+        executionMode: ExecutionMode = ExecutionMode.AUTO_DECIDE,
+        sandboxPath: String = "/storage/emulated/0/Documents/PocketAgent/Sandbox"
     ): String {
         val cleanedCustom = customPrompt.trim()
-        if (!useDefaultPrompt) {
-            return cleanedCustom
-        }
-        val base = buildDefaultPrompt(
-            hasAllFilesAccess = hasAllFilesAccess,
-            memories = memories,
-            phoneUseEnabled = phoneUseEnabled,
-            accessibilityConnected = accessibilityConnected,
-            now = now
-        )
-        return if (cleanedCustom.isEmpty()) {
-            base
+        val basePart = if (!useDefaultPrompt) {
+            cleanedCustom
         } else {
-            "$base\n\n用户自定义指令：\n$cleanedCustom"
+            val base = buildDefaultPrompt(
+                hasAllFilesAccess = hasAllFilesAccess,
+                memories = memories,
+                phoneUseEnabled = phoneUseEnabled,
+                accessibilityConnected = accessibilityConnected,
+                now = now,
+                userQueryHint = userQueryHint,
+                executionMode = executionMode,
+                sandboxPath = sandboxPath
+            )
+            if (cleanedCustom.isEmpty()) base else "$base\n\n用户自定义指令：\n$cleanedCustom"
         }
+
+        val skillsBlock = buildSkillsTailBlock(enabledSkills)
+        return when {
+            basePart.isBlank() && skillsBlock.isBlank() -> ""
+            basePart.isBlank() -> skillsBlock
+            skillsBlock.isBlank() -> basePart
+            else -> "$basePart\n\n$skillsBlock"
+        }
+    }
+
+    private fun buildSkillsTailBlock(enabledSkills: List<SkillPlugin>): String {
+        val active = enabledSkills.filter { it.enabled }.sortedBy { it.id }
+        if (active.isEmpty()) return ""
+
+        val onDemand = active.filter { it.activationMode == SkillActivationMode.ON_DEMAND }
+        val always = active.filter { it.activationMode == SkillActivationMode.ALWAYS }
+        val sb = StringBuilder()
+
+        if (onDemand.isNotEmpty()) {
+            sb.appendLine("已启用的按需 Skills（当任务匹配时请先调用 use_skill 加载正文）：")
+            for (skill in onDemand) {
+                sb.append("- ").append(skill.name).append("：").append(skill.description).append('\n')
+            }
+        }
+        if (always.isNotEmpty()) {
+            if (sb.isNotEmpty()) sb.append('\n')
+            sb.appendLine("已启用的常驻 Skills：")
+            for (skill in always) {
+                sb.append("### ").append(skill.name).append('\n')
+                sb.append(skill.instructions.trim()).append('\n')
+            }
+        }
+        return sb.toString().trim()
     }
 
     fun buildDefaultPrompt(
@@ -38,7 +77,10 @@ class SystemPromptBuilder {
         memories: List<UserMemoryEntity>,
         phoneUseEnabled: Boolean = false,
         accessibilityConnected: Boolean = false,
-        now: ZonedDateTime = ZonedDateTime.now()
+        now: ZonedDateTime = ZonedDateTime.now(),
+        userQueryHint: String = "",
+        executionMode: ExecutionMode = ExecutionMode.AUTO_DECIDE,
+        sandboxPath: String = "/storage/emulated/0/Documents/PocketAgent/Sandbox"
     ): String {
         val formatter = DateTimeFormatter.ofPattern("yyyy-MM-dd (EEEE)")
         val dateStr = now.format(formatter)
@@ -66,7 +108,12 @@ class SystemPromptBuilder {
         sb.appendLine("5. 手机屏幕空间有限，最终答复保持结构清晰、重点突出、精炼易读（优先中文）。")
         sb.appendLine("6. 当用户明确表达长期归档规则或个人偏好（例如“以后发票都放到某目录”、“回答尽量简短”）时，可调用 save_memory 记录。")
         sb.appendLine("7. 查询当前精确时间、打开本地文件、打开网页/DeepLink、查询蓝牙/Wi-Fi/电量状态、直达系统设置页、读写剪贴板或分享内容时，优先调用 system_action 一步直达，不要走屏幕点击。")
-        sb.appendLine("8. 所有对 PocketAgent 自身的查看与操作（搜索/下载/取消/删除端侧离线模型、拉取在线模型列表、切换模型或改 Model ID、查下载进度、释放端侧内存、触发截图离线 OCR、管理隐私目录/保护名单、撤销文件整理、开关 Phone Use、调整单轮最大思考步数、修改系统提示词）全部直接调用 app_control，严禁使用 phone_action 模拟点击 PocketAgent 自身界面。")
+        sb.appendLine("8. 需要联网搜索、查资料、打开并阅读网页或点击/填写网页表单（非密码框）时，优先调用内置微型浏览器 web_browser（search 默认必应，open/read_page/click/type/show）；遇到人机验证/登录页时停止自动操作并提示用户在内置浏览器中手动完成。")
+        sb.appendLine("9. 用户希望到点自动执行或定期执行的提醒/巡检/搜索汇总任务，优先调用 scheduled_task 创建/管理后台定时任务。")
+        sb.appendLine("10. 编辑已有文本/Markdown 笔记用 edit_text_file（自动备份可撤销）；数值/日期/CSV 汇总计算用 calculate_data（严禁心算）；长任务用 manage_plan 展示进度；查/建联系人用 search_contacts、查通知摘要用 read_notifications、转写录音用 transcribe_audio。")
+        sb.appendLine("11. 硬件与系统直控优先用 device_control（音量/静音/勿扰/媒体播放/手电筒/震动/亮度/息屏/快捷面板/锁屏/截屏/定位/保活）；查/开应用、拨号/短信/邮件/地图导航优先用 app_manager；查最新照片/截图/录音/视频与存储空间用 media_store；静默设闹钟与倒计时用 system_calendar_alarm（type=ALARM/TIMER）；命令行批处理用 local_shell。")
+        sb.appendLine("12. 所有对 PocketAgent 自身的查看与操作（搜索/下载/取消/删除端侧离线模型、拉取在线模型列表、切换模型或改 Model ID、查下载进度、释放端侧内存、触发截图离线 OCR、管理隐私目录/保护名单、撤销文件整理、开关 Phone Use、调整单轮最大思考步数、修改系统提示词）全部直接调用 app_control，严禁使用 phone_action 模拟点击 PocketAgent 自身界面。")
+        sb.appendLine("13. 隐私护盾默认屏蔽密码、验证码、金融账单、密钥/.env、身份证、隐私目录与定位；若被屏蔽请如实告知用户可在「4 档 · 无限制执行」的提示词中明确点名对应方面以本轮解锁。")
         if (phoneUseEnabled) {
             sb.appendLine()
             sb.appendLine("Phone Use（跨 App 操控）规范：")
@@ -78,13 +125,19 @@ class SystemPromptBuilder {
         sb.appendLine()
         sb.appendLine("当前日期：$dateStr")
         sb.appendLine("存储权限状态：$storageStatus")
+        sb.appendLine("当前执行档位：${executionMode.fullLabel}（沙箱目录：$sandboxPath）")
         if (phoneUseEnabled) {
             sb.appendLine("Phone Use（跨 App 操控）状态：" + if (accessibilityConnected) "无障碍服务已连接，可正常执行。" else "无障碍服务未开启，若需要操作屏幕请引导用户前往「设置 → 实验室 · Phone Use」开启无障碍服务。")
         }
         if (memories.isNotEmpty()) {
+            val selected = MemoryRetriever.selectRelevant(memories, userQueryHint, maxCount = 12)
             sb.appendLine()
-            sb.appendLine("用户个人长期记忆（请优先遵守用户习惯）：")
-            for (mem in memories) {
+            if (selected.size < memories.size) {
+                sb.appendLine("用户个人长期记忆（共 ${memories.size} 条，已按相关性召回 ${selected.size} 条；如需查找更早记忆可调用 save_memory(action=SEARCH)）：")
+            } else {
+                sb.appendLine("用户个人长期记忆（请优先遵守用户习惯）：")
+            }
+            for (mem in selected) {
                 sb.append("- [").append(mem.category).append("] ").append(mem.content).append('\n')
             }
         }

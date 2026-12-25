@@ -16,12 +16,15 @@ import android.provider.Settings
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
 import com.pocketagent.core.agent.DiffPreview
+import com.pocketagent.core.agent.PrivacyShield
 import com.pocketagent.core.agent.RiskLevel
+import com.pocketagent.core.agent.currentPrivacyGrant
 import com.pocketagent.tools.AgentTool
 import com.pocketagent.tools.ToolResult
 import com.pocketagent.tools.file.PathSecurityValidator
 import com.pocketagent.tools.phoneuse.AgentAccessibilityService
 import com.pocketagent.tools.phoneuse.AppLauncherHelper
+import com.pocketagent.ui.chat.TtsSpeaker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
@@ -42,11 +45,12 @@ import java.time.format.DateTimeFormatter
 class SystemActionTool(
     private val context: Context,
     private val validator: PathSecurityValidator,
-    private val appLauncherHelper: AppLauncherHelper
+    private val appLauncherHelper: AppLauncherHelper,
+    private val ttsSpeaker: TtsSpeaker? = null
 ) : AgentTool {
 
     override val name = "system_action"
-    override val description = "Android 原生一步直达工具（极省 Token，优先于 Phone Use）：open_file(用系统应用打开本地文件)、open_url(打开网页或 App DeepLink/搜索直达)、open_settings(直达蓝牙/Wi-Fi/存储/应用详情等设置页)、device_status(直读当前精确时间/电量/Wi-Fi/蓝牙/音量/亮度)、clipboard_read/clipboard_write(读写剪贴板)、share_content(系统分享文本或文件)。"
+    override val description = "Android 原生一步直达工具（极省 Token，优先于 Phone Use）：open_file(用系统应用打开本地文件)、open_url(打开网页或 App DeepLink/搜索直达)、open_settings(直达蓝牙/Wi-Fi/存储/应用详情等设置页)、device_status(直读当前精确时间/电量/Wi-Fi/蓝牙/音量/亮度)、clipboard_read/clipboard_write(读写剪贴板)、share_content(系统分享文本或文件)、speak_text/stop_speaking(原生 TTS 语音播报与停止)。"
     override val riskLevel = RiskLevel.READ_ONLY
 
     override val parametersSchema: JsonObject = buildJsonObject {
@@ -64,7 +68,9 @@ class SystemActionTool(
                             "device_status",
                             "clipboard_read",
                             "clipboard_write",
-                            "share_content"
+                            "share_content",
+                            "speak_text",
+                            "stop_speaking"
                         ).forEach { add(JsonPrimitive(it)) }
                     })
                 })
@@ -162,6 +168,19 @@ class SystemActionTool(
                 path = args["path"]?.jsonPrimitive?.contentOrNull,
                 packageName = args["packageName"]?.jsonPrimitive?.contentOrNull
             )
+            "speak_text" -> {
+                val text = args["text"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                if (text.isEmpty()) ToolResult(false, "缺少 text 参数")
+                else if (ttsSpeaker == null) ToolResult(false, "TTS 播报引擎不可用")
+                else {
+                    ttsSpeaker.speakStandalone(text)
+                    ToolResult(true, "已开始语音播报（${text.take(40)}…）。")
+                }
+            }
+            "stop_speaking" -> {
+                ttsSpeaker?.stop()
+                ToolResult(true, "已停止语音播报。")
+            }
             else -> ToolResult(false, "不支持的 system_action：$action")
         }
     }
@@ -324,24 +343,32 @@ class SystemActionTool(
         ToolResult(true, payload.toString())
     }
 
-    private suspend fun executeClipboardRead(): ToolResult = withContext(Dispatchers.Main) {
-        runCatching {
-            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                ?: return@withContext ToolResult(false, "无法获取剪贴板服务")
-            val clip = cm.primaryClip
-            val itemText = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()
-            if (itemText.isNullOrEmpty()) {
-                ToolResult(true, "(剪贴板为空或当前系统限制后台读取)")
-            } else {
-                val truncated = if (itemText.length > 2_000) {
-                    itemText.take(2_000) + "...(已截断，共 ${itemText.length} 字符)"
+    private suspend fun executeClipboardRead(): ToolResult {
+        val grant = currentPrivacyGrant()
+        return withContext(Dispatchers.Main) {
+            runCatching {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    ?: return@withContext ToolResult(false, "无法获取剪贴板服务")
+                val clip = cm.primaryClip
+                val itemText = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()
+                if (itemText.isNullOrEmpty()) {
+                    ToolResult(true, "(剪贴板为空或当前系统限制后台读取)")
                 } else {
-                    itemText
+                    val truncated = if (itemText.length > 2_000) {
+                        itemText.take(2_000) + "...(已截断，共 ${itemText.length} 字符)"
+                    } else {
+                        itemText
+                    }
+                    val redacted = PrivacyShield.redactSensitiveText(truncated, grant)
+                    val note = if (redacted.redactedScopes.isNotEmpty()) {
+                        val labels = redacted.redactedScopes.joinToString(" / ") { it.label }
+                        "\n[隐私护盾已屏蔽：$labels。如需读取，请在 4 档无限制模式提示词中明确点名]"
+                    } else ""
+                    ToolResult(true, redacted.text + note)
                 }
-                ToolResult(true, truncated)
+            }.getOrElse {
+                ToolResult(false, "读取剪贴板失败：${it.message}")
             }
-        }.getOrElse {
-            ToolResult(false, "读取剪贴板失败：${it.message}")
         }
     }
 

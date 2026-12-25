@@ -118,8 +118,11 @@ class UiTreeCompressorTest {
         assertFalse(formatted.contains("(40,100,500,200)"))
         assertFalse(formatted.contains("(1080x2400)"))
         assertTrue(formatted.contains("[1] \"搜索哔哩哔哩\" (click)"))
-        assertTrue(formatted.contains("[2] Input \"请输入密码\" (pwd,edit)"))
+        assertTrue(formatted.contains("[2] Input \"[密码已屏蔽]\" (pwd,edit)"))
         assertTrue(formatted.contains("检测到密码框"))
+
+        val unmasked = UiTreeCompressor.formatForLlm(snap, maskPasswordLabels = false)
+        assertTrue(unmasked.contains("[2] Input \"请输入密码\" (pwd,edit)"))
 
         val withBounds = UiTreeCompressor.formatForLlm(snap, includeBounds = true)
         assertTrue(withBounds.contains("(1080x2400)"))

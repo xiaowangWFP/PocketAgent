@@ -71,9 +71,11 @@ import com.pocketagent.core.llm.ProviderType
 import com.pocketagent.data.db.ChatSessionEntity
 import com.pocketagent.data.prefs.AppSettingsSnapshot
 import com.pocketagent.data.worker.ScreenshotIndexWorker
+import com.pocketagent.ui.automations.AutomationsScreen
 import com.pocketagent.ui.chat.ChatScreen
 import com.pocketagent.ui.chat.ChatViewModel
 import com.pocketagent.ui.history.HistoryScreen
+import com.pocketagent.ui.plugins.PluginsScreen
 import com.pocketagent.ui.settings.SettingsScreen
 import com.pocketagent.ui.theme.AppIcons
 import com.pocketagent.ui.theme.PocketAgentTheme
@@ -87,13 +89,16 @@ import java.time.ZoneId
 private enum class AppRoute {
     CHAT,
     HISTORY,
-    SETTINGS
+    SETTINGS,
+    PLUGINS,
+    AUTOMATIONS
 }
 
 class MainActivity : ComponentActivity() {
 
     private lateinit var chatViewModel: ChatViewModel
     private val pendingRouteToChat = mutableStateOf(0)
+    private val pendingOpenSessionId = mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -130,8 +135,19 @@ class MainActivity : ComponentActivity() {
                         currentRoute = AppRoute.CHAT
                     }
                 }
+                val openSessionReq by pendingOpenSessionId
+                androidx.compose.runtime.LaunchedEffect(openSessionReq) {
+                    val sid = openSessionReq
+                    if (!sid.isNullOrBlank()) {
+                        pendingOpenSessionId.value = null
+                        currentRoute = AppRoute.CHAT
+                        chatViewModel.selectSession(sid)
+                    }
+                }
 
-                if (currentRoute != AppRoute.CHAT) {
+                if (currentRoute == AppRoute.PLUGINS || currentRoute == AppRoute.AUTOMATIONS) {
+                    BackHandler { currentRoute = AppRoute.SETTINGS }
+                } else if (currentRoute != AppRoute.CHAT) {
                     BackHandler { currentRoute = AppRoute.CHAT }
                 } else if (drawerState.isOpen) {
                     BackHandler { scope.launch { drawerState.close() } }
@@ -192,7 +208,27 @@ class MainActivity : ComponentActivity() {
                         AppRoute.SETTINGS -> {
                             SettingsScreen(
                                 container = container,
-                                onBack = { currentRoute = AppRoute.CHAT }
+                                onBack = { currentRoute = AppRoute.CHAT },
+                                onOpenPlugins = { currentRoute = AppRoute.PLUGINS },
+                                onOpenAutomations = { currentRoute = AppRoute.AUTOMATIONS }
+                            )
+                        }
+
+                        AppRoute.PLUGINS -> {
+                            PluginsScreen(
+                                container = container,
+                                onBack = { currentRoute = AppRoute.SETTINGS }
+                            )
+                        }
+
+                        AppRoute.AUTOMATIONS -> {
+                            AutomationsScreen(
+                                container = container,
+                                onBack = { currentRoute = AppRoute.SETTINGS },
+                                onOpenSession = { sessionId ->
+                                    currentRoute = AppRoute.CHAT
+                                    chatViewModel.selectSession(sessionId)
+                                }
                             )
                         }
                     }
@@ -219,6 +255,16 @@ class MainActivity : ComponentActivity() {
             intent.removeExtra(EXTRA_TRIGGER_OCR_INDEX)
             ScreenshotIndexWorker.enqueueImmediate(applicationContext)
         }
+        if (BuildConfig.DEBUG && intent?.getBooleanExtra(EXTRA_PREVIEW_OVERLAY, false) == true) {
+            intent.removeExtra(EXTRA_PREVIEW_OVERLAY)
+            (application as PocketAgentApp).container.floatingOverlayManager.showPreview(8_000L)
+        }
+        val openSid = intent?.getStringExtra(EXTRA_OPEN_SESSION_ID)
+        if (!openSid.isNullOrBlank()) {
+            intent.removeExtra(EXTRA_OPEN_SESSION_ID)
+            pendingOpenSessionId.value = openSid
+            return
+        }
         val prompt = intent?.getStringExtra(EXTRA_SHARED_PROMPT) ?: return
         intent.removeExtra(EXTRA_SHARED_PROMPT)
         if (prompt.isNotBlank()) {
@@ -229,7 +275,9 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_SHARED_PROMPT = "extra_shared_prompt"
+        const val EXTRA_OPEN_SESSION_ID = "extra_open_session_id"
         const val EXTRA_TRIGGER_OCR_INDEX = "extra_trigger_ocr_index"
+        const val EXTRA_PREVIEW_OVERLAY = "extra_preview_overlay"
     }
 }
 

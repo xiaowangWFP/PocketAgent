@@ -104,15 +104,19 @@ object UiTreeCompressor {
         )
     }
 
-    fun formatForLlm(snapshot: CompressedScreenSnapshot, includeBounds: Boolean = false): String {
+    fun formatForLlm(
+        snapshot: CompressedScreenSnapshot,
+        includeBounds: Boolean = false,
+        maskPasswordLabels: Boolean = true
+    ): String {
         val sb = StringBuilder()
         sb.append("App: ").append(snapshot.packageName)
         if (includeBounds && snapshot.screenWidth > 0 && snapshot.screenHeight > 0) {
             sb.append(" (").append(snapshot.screenWidth).append("x").append(snapshot.screenHeight).append(")")
         }
         sb.append('\n')
-        if (snapshot.hasPasswordField) {
-            sb.append("⚠ 检测到密码框，禁止读取或输入密码。\n")
+        if (snapshot.hasPasswordField && maskPasswordLabels) {
+            sb.append("⚠ 检测到密码框，隐私护盾已屏蔽读取或输入密码。\n")
         }
         if (snapshot.nodes.isEmpty()) {
             sb.append("(未提取到可交互文本节点，可能是图片/Canvas/H5 页面；若当前模型支持 Vision，可使用 useVisionFallback=true 截屏识别)")
@@ -124,7 +128,9 @@ object UiTreeCompressor {
             if (roleLabel.isNotEmpty()) {
                 sb.append(' ').append(roleLabel)
             }
-            if (n.label.isNotBlank()) {
+            if (n.isPassword && maskPasswordLabels) {
+                sb.append(" \"[密码已屏蔽]\"")
+            } else if (n.label.isNotBlank()) {
                 sb.append(" \"").append(n.label.replace('\n', ' ')).append('"')
             }
             val flags = buildList {

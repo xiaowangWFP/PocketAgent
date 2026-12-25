@@ -2,11 +2,13 @@ package com.pocketagent.ui.settings
 
 import android.Manifest
 import android.app.DownloadManager
+import android.app.NotificationManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.PowerManager
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -86,6 +88,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import com.pocketagent.BuildConfig
+import com.pocketagent.core.agent.ExecutionMode
 import com.pocketagent.core.llm.LocalDownloadState
 import com.pocketagent.core.llm.LocalModelCatalog
 import com.pocketagent.core.llm.LocalRuntimeState
@@ -100,7 +103,9 @@ import com.pocketagent.data.prefs.AppSettingsPrefs
 import com.pocketagent.data.prefs.AppSettingsSnapshot
 import com.pocketagent.data.worker.ScreenshotIndexWorker
 import com.pocketagent.di.AppContainer
+import com.pocketagent.service.NotificationInboxStore
 import com.pocketagent.tools.phoneuse.AgentAccessibilityService
+import com.pocketagent.ui.common.DeviceAuthHelper
 import com.pocketagent.ui.common.ModelPickerDialog
 import com.pocketagent.ui.common.PocketSegmentedControl
 import com.pocketagent.ui.common.PocketSwitch
@@ -116,6 +121,8 @@ import java.util.UUID
 fun SettingsScreen(
     container: AppContainer,
     onBack: () -> Unit = {},
+    onOpenPlugins: () -> Unit = {},
+    onOpenAutomations: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -152,6 +159,8 @@ fun SettingsScreen(
     var expandPhoneUseDetails by remember { mutableStateOf(false) }
     var expandOcrDetails by remember { mutableStateOf(false) }
     var expandPrivacyDirs by remember { mutableStateOf(false) }
+    var expandExecutionMode by remember { mutableStateOf(false) }
+    var showUnrestrictedDialog by remember { mutableStateOf(false) }
 
     val a11yConnected by AgentAccessibilityService.serviceState.collectAsStateWithLifecycle()
     var canDrawOverlays by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
@@ -161,6 +170,8 @@ fun SettingsScreen(
     val localRuntimeState by container.localModelRuntimeManager.runtimeState.collectAsStateWithLifecycle()
     val memories by container.database.userMemoryDao().observeAll()
         .collectAsStateWithLifecycle(initialValue = emptyList())
+    val pluginState by container.pluginManager.state.collectAsStateWithLifecycle()
+    val scheduledTasks by container.scheduledTaskManager.tasks.collectAsStateWithLifecycle()
 
     var customPromptDraft by remember(settings.customSystemPrompt) { mutableStateOf(settings.customSystemPrompt) }
     var showPromptPreview by remember { mutableStateOf(false) }
@@ -179,6 +190,69 @@ fun SettingsScreen(
         hasCalendarAccess = ok
         statusMessage = if (ok) "已授予日历读写权限，可直接静默写入日程。" else "未授予日历权限，添加日程时将拉起系统编辑页。"
     }
+
+    val hasContactsPermFn: () -> Boolean = {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_CONTACTS) == PackageManager.PERMISSION_GRANTED
+    }
+    val hasReadContactsOnlyFn: () -> Boolean = {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
+    }
+    var hasContactsAccess by remember { mutableStateOf(hasContactsPermFn()) }
+    var hasReadContactsOnly by remember { mutableStateOf(hasReadContactsOnlyFn()) }
+    val contactsPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { result ->
+        val r = result[Manifest.permission.READ_CONTACTS] == true
+        val w = result[Manifest.permission.WRITE_CONTACTS] == true
+        hasReadContactsOnly = r
+        hasContactsAccess = r && w
+        statusMessage = when {
+            r && w -> "已授予通讯录读写权限，Agent 可检索与新建联系人。"
+            r -> "已授予通讯录只读权限，新建联系人时将拉起系统页面。"
+            else -> "未授予通讯录权限。"
+        }
+    }
+
+    val hasLocationPermFn: () -> Boolean = {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+    }
+    var hasLocationAccess by remember { mutableStateOf(hasLocationPermFn()) }
+    val locationPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { result ->
+        val ok = result[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            result[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        hasLocationAccess = ok
+        statusMessage = if (ok) "已授予定位权限（仍受隐私护盾默认屏蔽，4 档提示词提及定位时解锁）。" else "未授予定位权限。"
+    }
+
+    val hasCallPhonePermFn: () -> Boolean = {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED
+    }
+    var hasCallPhoneAccess by remember { mutableStateOf(hasCallPhonePermFn()) }
+    val callPhonePermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasCallPhoneAccess = granted
+        statusMessage = if (granted) "已授予直接拨号权限。" else "未授予直接拨号权限（将使用预填拨号盘）。"
+    }
+
+    val canWriteSettingsFn: () -> Boolean = { Settings.System.canWrite(context) }
+    var canWriteSettings by remember { mutableStateOf(canWriteSettingsFn()) }
+    val hasDndAccessFn: () -> Boolean = {
+        (context.getSystemService(android.content.Context.NOTIFICATION_SERVICE) as? NotificationManager)
+            ?.isNotificationPolicyAccessGranted == true
+    }
+    var hasDndAccess by remember { mutableStateOf(hasDndAccessFn()) }
+    val ignoringBatteryFn: () -> Boolean = {
+        (context.getSystemService(android.content.Context.POWER_SERVICE) as? PowerManager)
+            ?.isIgnoringBatteryOptimizations(context.packageName) == true
+    }
+    var ignoringBattery by remember { mutableStateOf(ignoringBatteryFn()) }
+
+    var hasNotifListenerAccess by remember { mutableStateOf(NotificationInboxStore.isListenerEnabled(context)) }
 
     val localModelPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -213,6 +287,14 @@ fun SettingsScreen(
                 } else true
                 canDrawOverlays = Settings.canDrawOverlays(context)
                 hasCalendarAccess = hasCalendarPermsFn()
+                hasContactsAccess = hasContactsPermFn()
+                hasReadContactsOnly = hasReadContactsOnlyFn()
+                hasLocationAccess = hasLocationPermFn()
+                hasCallPhoneAccess = hasCallPhonePermFn()
+                canWriteSettings = canWriteSettingsFn()
+                hasDndAccess = hasDndAccessFn()
+                ignoringBattery = ignoringBatteryFn()
+                hasNotifListenerAccess = NotificationInboxStore.isListenerEnabled(context)
                 container.localModelManager.syncActiveSystemDownloads()
             }
         }
@@ -886,7 +968,125 @@ fun SettingsScreen(
 
             // Group 2: 权限与工具
             item(key = "group_permissions") {
+                val enabledSkillCount = pluginState.skills.count { it.enabled }
+                val enabledMcpToolsCount = pluginState.mcpServers.filter { it.enabled }.sumOf { it.cachedTools.size }
+                val enabledHttpCount = pluginState.httpServices.count { it.enabled }
+                val enabledTaskCount = scheduledTasks.count { it.enabled }
+                val currentMode = ExecutionMode.fromKey(settings.executionMode)
                 SettingsGroup(title = "权限与工具") {
+                    // 执行权限档位（与底部输入框盾牌同步）
+                    SettingsRow(
+                        icon = AppIcons.Shield,
+                        label = "执行权限档位",
+                        subtitle = currentMode.description,
+                        accentIcon = currentMode != ExecutionMode.CHAT_READ_ONLY,
+                        onClick = { expandExecutionMode = !expandExecutionMode },
+                        trailing = {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = currentMode.shortLabel,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (currentMode == ExecutionMode.UNRESTRICTED) colors.danger else colors.accentStrong
+                                )
+                                ChevronTrailing(expanded = expandExecutionMode)
+                            }
+                        }
+                    )
+                    AnimatedVisibility(visible = expandExecutionMode) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(colors.bg.copy(alpha = 0.55f))
+                                .padding(horizontal = 13.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            ExecutionMode.entries.forEach { mode ->
+                                val selected = mode == currentMode
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(if (selected) colors.surface else Color.Transparent)
+                                        .border(
+                                            1.dp,
+                                            if (selected) {
+                                                if (mode == ExecutionMode.UNRESTRICTED) colors.danger else colors.accent
+                                            } else colors.borderSoft,
+                                            RoundedCornerShape(10.dp)
+                                        )
+                                        .clickable {
+                                            if (mode == ExecutionMode.UNRESTRICTED && currentMode != ExecutionMode.UNRESTRICTED) {
+                                                DeviceAuthHelper.authenticateForUnrestricted(context) { result ->
+                                                    when (result) {
+                                                        DeviceAuthHelper.AuthResult.Verified -> {
+                                                            scope.launch { container.settingsPrefs.setExecutionMode(ExecutionMode.UNRESTRICTED) }
+                                                            statusMessage = "已解锁「4 档 · 无限制执行」（隐私护盾仍默认开启）。"
+                                                        }
+                                                        DeviceAuthHelper.AuthResult.FallbackDialogRequired -> showUnrestrictedDialog = true
+                                                        else -> Unit
+                                                    }
+                                                }
+                                            } else {
+                                                scope.launch { container.settingsPrefs.setExecutionMode(mode) }
+                                                statusMessage = "已切换为「${mode.fullLabel}」。"
+                                            }
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(mode.fullLabel, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = colors.text)
+                                        Text(mode.description, fontSize = 11.sp, color = colors.text3)
+                                    }
+                                    if (selected) {
+                                        Icon(
+                                            imageVector = AppIcons.Check,
+                                            contentDescription = null,
+                                            tint = if (mode == ExecutionMode.UNRESTRICTED) colors.danger else colors.accent,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            Text(
+                                text = "沙箱目录：${container.pathValidator.sandboxRootCanonical}",
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.5.sp,
+                                color = colors.text3
+                            )
+                        }
+                    }
+
+                    RowDivider()
+
+                    // 外接插件（Skills / MCP / HTTP）
+                    SettingsRow(
+                        icon = AppIcons.Wrench,
+                        label = "外接插件（Skill · MCP · HTTP）",
+                        subtitle = "已启用 $enabledSkillCount Skill · $enabledMcpToolsCount MCP工具 · $enabledHttpCount HTTP",
+                        accentIcon = true,
+                        onClick = onOpenPlugins,
+                        trailing = { ChevronTrailing(expanded = false) }
+                    )
+
+                    RowDivider()
+
+                    // 定时任务与自动化
+                    SettingsRow(
+                        icon = AppIcons.AlarmClock,
+                        label = "定时任务与自动化",
+                        subtitle = if (scheduledTasks.isEmpty()) "尚未创建后台定时任务" else "已启用 $enabledTaskCount / ${scheduledTasks.size} 个任务",
+                        accentIcon = true,
+                        onClick = onOpenAutomations,
+                        trailing = { ChevronTrailing(expanded = false) }
+                    )
+
+                    RowDivider()
+
                     // 所有文件访问
                     SettingsRow(
                         icon = AppIcons.Folder,
@@ -1014,6 +1214,165 @@ fun SettingsScreen(
 
                     RowDivider()
 
+                    // 通讯录读写权限
+                    SettingsRow(
+                        icon = AppIcons.Phone,
+                        label = "通讯录读写权限",
+                        subtitle = "检索号码邮箱与静默新建联系人",
+                        trailing = {
+                            if (hasContactsAccess) {
+                                StatusPillOk("已开启")
+                            } else {
+                                SmallAccentButton(if (hasReadContactsOnly) "补写权限" else "去授权") {
+                                    contactsPermLauncher.launch(
+                                        arrayOf(
+                                            Manifest.permission.READ_CONTACTS,
+                                            Manifest.permission.WRITE_CONTACTS
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    )
+
+                    RowDivider()
+
+                    // 修改系统设置（亮度 / 息屏时间）
+                    SettingsRow(
+                        icon = AppIcons.Sliders,
+                        label = "修改系统设置（亮度 / 息屏）",
+                        subtitle = "供 device_control 直调屏幕亮度与息屏时间",
+                        trailing = {
+                            if (canWriteSettings) {
+                                StatusPillOk("已开启")
+                            } else {
+                                SmallAccentButton("去授权") {
+                                    runCatching {
+                                        context.startActivity(
+                                            Intent(
+                                                Settings.ACTION_MANAGE_WRITE_SETTINGS,
+                                                Uri.parse("package:${context.packageName}")
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    )
+
+                    RowDivider()
+
+                    // 勿扰模式权限
+                    SettingsRow(
+                        icon = AppIcons.Volume,
+                        label = "勿扰模式权限",
+                        subtitle = "供 device_control 切换静音与勿扰模式",
+                        trailing = {
+                            if (hasDndAccess) {
+                                StatusPillOk("已开启")
+                            } else {
+                                SmallAccentButton("去开启") {
+                                    runCatching {
+                                        context.startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
+                                    }
+                                }
+                            }
+                        }
+                    )
+
+                    RowDivider()
+
+                    // 后台保活（忽略电池优化）
+                    SettingsRow(
+                        icon = AppIcons.AlarmClock,
+                        label = "后台保活（忽略电池优化）",
+                        subtitle = "保障后台定时任务准点执行",
+                        trailing = {
+                            if (ignoringBattery) {
+                                StatusPillOk("已开启")
+                            } else {
+                                SmallAccentButton("去开启") {
+                                    runCatching {
+                                        @Suppress("BatteryLife")
+                                        context.startActivity(
+                                            Intent(
+                                                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                                Uri.parse("package:${context.packageName}")
+                                            )
+                                        )
+                                    }.onFailure {
+                                        runCatching {
+                                            context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    )
+
+                    RowDivider()
+
+                    // 定位权限（按需提示词解锁）
+                    SettingsRow(
+                        icon = AppIcons.Globe,
+                        label = "定位权限（按需提示词解锁）",
+                        subtitle = "默认被隐私护盾屏蔽，4 档提及定位时才可读",
+                        trailing = {
+                            if (hasLocationAccess) {
+                                StatusPillOk("已开启")
+                            } else {
+                                SmallAccentButton("去授权") {
+                                    locationPermLauncher.launch(
+                                        arrayOf(
+                                            Manifest.permission.ACCESS_FINE_LOCATION,
+                                            Manifest.permission.ACCESS_COARSE_LOCATION
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    )
+
+                    RowDivider()
+
+                    // 直接拨号权限（可选）
+                    SettingsRow(
+                        icon = AppIcons.Phone,
+                        label = "直接拨号权限（可选）",
+                        subtitle = "未授权时默认仅预填拨号盘",
+                        trailing = {
+                            if (hasCallPhoneAccess) {
+                                StatusPillOk("已开启")
+                            } else {
+                                SmallAccentButton("去授权") {
+                                    callPhonePermLauncher.launch(Manifest.permission.CALL_PHONE)
+                                }
+                            }
+                        }
+                    )
+
+                    RowDivider()
+
+                    // 通知摘要权限
+                    SettingsRow(
+                        icon = AppIcons.Info,
+                        label = "通知摘要权限",
+                        subtitle = "纯端侧缓存 48h 通知，供整理快递/账单/会议",
+                        trailing = {
+                            if (hasNotifListenerAccess) {
+                                StatusPillOk("已开启")
+                            } else {
+                                SmallAccentButton("去开启") {
+                                    runCatching {
+                                        context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                                    }
+                                }
+                            }
+                        }
+                    )
+
+                    RowDivider()
+
                     // 悬浮窗
                     SettingsRow(
                         icon = AppIcons.Overlay,
@@ -1030,8 +1389,8 @@ fun SettingsScreen(
                                         color = colors.accentStrong,
                                         modifier = Modifier
                                             .clickable {
-                                                container.floatingOverlayManager.showPreview(5_000L)
-                                                statusMessage = "已显示悬浮胶囊预览（5 秒后自动隐藏，可拖动）。"
+                                                container.floatingOverlayManager.showPreview(8_000L)
+                                                statusMessage = "已显示悬浮助手预览（8 秒后自动隐藏，可拖动或点头像收起）。"
                                             }
                                             .padding(horizontal = 4.dp, vertical = 2.dp)
                                     )
@@ -1186,14 +1545,9 @@ fun SettingsScreen(
 
                     SettingsRow(
                         icon = AppIcons.Check,
-                        label = "自动放行轻量写操作",
-                        subtitle = "仅影响导出与日历；改名/移动/回收站必确认",
-                        trailing = {
-                            PocketSwitch(
-                                checked = settings.autoApproveSafeWrite,
-                                onCheckedChange = { scope.launch { container.settingsPrefs.setAutoApproveSafeWrite(it) } }
-                            )
-                        }
+                        label = "隐私护盾（全档位默认开启）",
+                        subtitle = "屏蔽密码/验证码/账单/.env密钥/证件/隐私目录/定位；仅 4 档提示词点名时按项解锁",
+                        trailing = { StatusPillOk("默认开启") }
                     )
 
                     RowDivider()
@@ -1249,6 +1603,37 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+
+    if (showUnrestrictedDialog) {
+        AlertDialog(
+            onDismissRequest = { showUnrestrictedDialog = false },
+            containerColor = colors.surface,
+            title = { Text("切换到「4 档 · 无限制执行」？", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = colors.text) },
+            text = {
+                Text(
+                    "开启后全机工具与后台自动化将免弹窗直接执行。隐私护盾仍默认屏蔽密码、验证码、金融账单、密钥/.env、身份证、隐私目录与定位；仅当你本轮提示词点名哪方面时才会精准解锁。",
+                    fontSize = 13.sp,
+                    color = colors.text2
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        scope.launch { container.settingsPrefs.setExecutionMode(ExecutionMode.UNRESTRICTED) }
+                        statusMessage = "已解锁「4 档 · 无限制执行」（隐私护盾仍默认开启）。"
+                        showUnrestrictedDialog = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.danger, contentColor = Color.White),
+                    shape = RoundedCornerShape(10.dp)
+                ) { Text("确认开启") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showUnrestrictedDialog = false }) {
+                    Text("取消", color = colors.text2)
+                }
+            }
+        )
     }
 
     if (showDownloadModelDialog) {

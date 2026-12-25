@@ -22,6 +22,7 @@ class PocketAgentApp : Application() {
         appScope.launch {
             container.modelRouter.seedDefaultsIfEmpty()
             runCatching { TrashCleanupWorker.scheduleDaily(this@PocketAgentApp) }
+            runCatching { container.scheduledTaskManager.rescheduleAllEnabled() }
             runCatching {
                 if (container.settingsPrefs.snapshot().backgroundOcrIndexEnabled) {
                     ScreenshotIndexWorker.schedulePeriodic(this@PocketAgentApp)
@@ -38,6 +39,7 @@ class PocketAgentApp : Application() {
                 level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
         ) {
             container.localModelRuntimeManager.release("onTrimMemory:$level")
+            container.miniBrowserEngine.onTrimMemory()
         }
     }
 }

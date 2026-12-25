@@ -25,7 +25,7 @@ class FileOrganizeTool(
 ) : AgentTool {
 
     override val name = "file_organize"
-    override val description = "批量执行文件整理操作（RENAME 重命名 / MOVE 移动 / TRASH 移入内置回收站 / MKDIR 新建目录）。必须经由用户可视化勾选确认卡片批准；TRASH 不会物理删除，全批次支持一键撤销。"
+    override val description = "批量执行文件整理操作（RENAME 重命名 / MOVE 移动 / TRASH 移入内置回收站 / MKDIR 新建目录 / UNZIP 安全解压 ZIP）。必须经由用户可视化勾选确认卡片批准；TRASH 不会物理删除，全批次支持一键撤销。"
     override val riskLevel = RiskLevel.CONFIRM_REQUIRED
     override val parametersSchema: JsonObject = buildJsonObject {
         put("type", "object")
@@ -46,6 +46,7 @@ class FileOrganizeTool(
                                     add(JsonPrimitive("MOVE"))
                                     add(JsonPrimitive("TRASH"))
                                     add(JsonPrimitive("MKDIR"))
+                                    add(JsonPrimitive("UNZIP"))
                                 })
                             })
                             put("sourcePath", buildJsonObject { put("type", "string") })
@@ -108,6 +109,12 @@ class FileOrganizeTool(
                     source = op.targetPath.ifBlank { op.sourcePath },
                     target = null
                 )
+                "UNZIP" -> DiffPreview(
+                    id = op.id,
+                    actionLabel = "解压 ZIP",
+                    source = op.sourcePath,
+                    target = op.targetPath.ifBlank { op.sourcePath.removeSuffix(".zip") }
+                )
                 "RENAME" -> DiffPreview(
                     id = op.id,
                     actionLabel = "重命名",
@@ -164,6 +171,52 @@ class FileOrganizeTool(
                                 val trashed = undoManager.moveToTrash(src, batchId, op.id)
                                 undoEntries += UndoLogEntry("TRASH", src.absolutePath, trashed.absolutePath)
                                 "已移入回收站"
+                            }
+                            "UNZIP" -> {
+                                val src = validator.validateReadPath(op.sourcePath).getOrThrow()
+                                if (!src.exists() || !src.isFile || !src.extension.equals("zip", ignoreCase = true)) {
+                                    error("源文件不是有效的 .zip 文件：${src.absolutePath}")
+                                }
+                                val rawDst = op.targetPath.ifBlank {
+                                    File(src.parentFile, src.nameWithoutExtension).absolutePath
+                                }
+                                val dstDir = validator.validateWritePath(rawDst).getOrThrow()
+                                if (!dstDir.exists() && !dstDir.mkdirs()) error("无法创建解压目录：${dstDir.absolutePath}")
+                                val canonicalRoot = dstDir.canonicalPath
+                                var fileCount = 0
+                                var totalBytes = 0L
+                                val maxFiles = 200
+                                val maxTotalBytes = 50L * 1024L * 1024L
+                                java.util.zip.ZipInputStream(src.inputStream()).use { zip ->
+                                    var entry = zip.nextEntry
+                                    while (entry != null) {
+                                        val entryFile = File(dstDir, entry.name)
+                                        val canonicalEntry = entryFile.canonicalPath
+                                        if (!canonicalEntry.startsWith("$canonicalRoot${File.separator}") && canonicalEntry != canonicalRoot) {
+                                            error("检测到不安全的 Zip-Slip 路径：${entry.name}")
+                                        }
+                                        if (entry.isDirectory) {
+                                            entryFile.mkdirs()
+                                        } else {
+                                            fileCount++
+                                            if (fileCount > maxFiles) error("ZIP 文件数超过安全上限（>$maxFiles）")
+                                            entryFile.parentFile?.mkdirs()
+                                            entryFile.outputStream().use { out ->
+                                                val buf = ByteArray(8192)
+                                                while (true) {
+                                                    val n = zip.read(buf)
+                                                    if (n <= 0) break
+                                                    totalBytes += n
+                                                    if (totalBytes > maxTotalBytes) error("ZIP 解压体积超过 50MB 安全上限")
+                                                    out.write(buf, 0, n)
+                                                }
+                                            }
+                                            undoEntries += UndoLogEntry("TRASH", src.absolutePath, entryFile.absolutePath)
+                                        }
+                                        entry = zip.nextEntry
+                                    }
+                                }
+                                "已安全解压 $fileCount 个文件至 ${dstDir.absolutePath}"
                             }
                             "RENAME", "MOVE" -> {
                                 val src = validator.validateWritePath(op.sourcePath).getOrThrow()

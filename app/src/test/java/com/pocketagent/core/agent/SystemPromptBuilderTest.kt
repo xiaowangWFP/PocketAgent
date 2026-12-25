@@ -96,4 +96,37 @@ class SystemPromptBuilderTest {
         assertTrue(staticRulesIdx in 0 until dateIdx)
         assertTrue(dateIdx < memoryIdx)
     }
+
+    @Test
+    fun build_appendsOnDemandAndAlwaysSkillsAtTail() {
+        val onDemand = com.pocketagent.core.plugin.SkillPlugin(
+            id = "s1",
+            name = "invoice-skill",
+            description = "提取发票字段",
+            instructions = "详细指令内容不应该直接出现",
+            activationMode = com.pocketagent.core.plugin.SkillActivationMode.ON_DEMAND,
+            enabled = true
+        )
+        val always = com.pocketagent.core.plugin.SkillPlugin(
+            id = "s2",
+            name = "tone-skill",
+            description = "语气规范",
+            instructions = "总是使用简洁分点中文回答。",
+            activationMode = com.pocketagent.core.plugin.SkillActivationMode.ALWAYS,
+            enabled = true
+        )
+        val result = builder.build(
+            hasAllFilesAccess = true,
+            memories = sampleMemories,
+            useDefaultPrompt = true,
+            customPrompt = "",
+            now = fixedTime,
+            enabledSkills = listOf(onDemand, always)
+        )
+        assertTrue(result.contains("use_skill"))
+        assertTrue(result.contains("invoice-skill：提取发票字段"))
+        assertFalse(result.contains("详细指令内容不应该直接出现"))
+        assertTrue(result.contains("总是使用简洁分点中文回答。"))
+        assertTrue(result.indexOf("核心规范") < result.indexOf("invoice-skill"))
+    }
 }

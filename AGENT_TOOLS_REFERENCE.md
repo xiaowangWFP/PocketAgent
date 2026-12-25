@@ -1,26 +1,37 @@
 # PocketAgent 工具与自我操控接口参考文档
 
-> **适用版本**：PocketAgent `0.1.0-mvp`（共注册 **12 个工具**：10 个常驻工具 + 2 个按需启用的 Phone Use 工具）  
+> **适用版本**：PocketAgent `0.1.0-mvp`（共注册 **24 个工具**：22 个常驻工具 + 2 个按需启用的 Phone Use 工具）  
 > **项目说明**：[README.md](README.md)
 
 ---
 
-## 1. 工具体系与安全分级模型
+## 1. 四档执行权限与软件级隐私护盾
 
-所有工具均实现统一接口 `AgentTool`（`app/src/main/java/com/pocketagent/tools/AgentTool.kt`），并由 `SafetyGuard` 在执行前按 `evaluateRiskLevel(args)` 动态判定风险等级：
+所有工具均实现统一接口 `AgentTool`（`app/src/main/java/com/pocketagent/tools/AgentTool.kt`），并由 `ExecutionPolicy.kt` + `SafetyGuard` 按当前执行档位与本轮隐私授权共同裁决：
 
-| 风险等级 | 枚举值 | 行为说明 |
+| 档位 | `ExecutionMode` | 能力边界与确认策略 |
 | :--- | :--- | :--- |
-| **只读** | `READ_ONLY` | 静默自动执行，不弹窗打扰 |
-| **轻量写操作** | `SAFE_WRITE` | 默认弹确认卡片；若用户在设置页开启「自动放行轻量写操作」，则直接执行 |
-| **敏感/高风险** | `CONFIRM_REQUIRED` | **强制挂起协程并弹出人工确认卡片**（Phone Use 场景同时在悬浮条弹出拒绝/允许按钮），不受自动放行开关影响 |
+| **1 档 · 仅聊天（只读）** | `CHAT_READ_ONLY` | 可读取文件、搜资料、网页只读、查媒体库/日程/设备状态，**严禁一切写入、修改、系统控制、终端与跨 App 执行** |
+| **2 档 · 沙箱执行（越界询问）** | `SANDBOX_ASK_OUTSIDE` | 专属沙箱（`Documents/PocketAgent/Sandbox`）内自由读写与运行终端；触碰沙箱外文件、系统设置或跨 App **一律弹窗确认** |
+| **3 档 · 自动决定** | `AUTO_DECIDE` | 只读与可逆安全操作自动放行；高风险删除/覆盖、**外部网页/通知/插件污染后的敏感外发**与金钱操作自动弹窗确认 |
+| **4 档 · 无限制执行** | `UNRESTRICTED` | 全机接口与后台自动化零弹窗直通（切入需指纹/锁屏认证）；**隐私项仍默认软件屏蔽，仅当本轮用户提示词点名哪方面时精准解锁哪方面，结束自动重新上锁** |
 
-### 不可妥协的代码层硬红线
-1. **绝不物理盲删文件**：`file_organize` 的 `TRASH` 动作仅移动至应用内置回收站 `.trash/<batchId>/`，支持 7 天内一键撤销。
-2. **绝不暴露 API Key**：`app_control` 永远不提供读取、打印或修改 API Key 的能力，且禁止通过工具删除模型配置。
-3. **路径黑名单校验**：`PathSecurityValidator` 在 Kotlin 层拦截 `..` 穿越及 `/system`、`/data`、`Android/data`、`Android/obb`、隐藏系统目录。
-4. **隐私目录防上传**：开启「隐私目录禁止上传云端 API」后，涉及隐私目录的工具调用在云端模型下会被拦截；若提示词命中隐私目录且存在就绪本地模型，则自动路由至本地执行。
-5. **Phone Use 密码框硬拦截**：任何 `isPassword == true` 的控件均返回 `HARD_BLOCK`，禁止读取与输入。
+### 软件级「隐私护盾」（全档位默认开启 · 提示词按项定向解锁）
+- **作用域**：`OTP_CODE`（验证码/动态码）、`PASSWORD_AUTH`（密码/口令/验证器）、`SECRET_CREDENTIALS`（密钥/Token/`.env`/私钥）、`FINANCIAL_DATA`（金融/账单/银行/余额）、`IDENTITY_PERSONAL`（身份证/证件号）、`PRIVACY_DIRECTORY`（用户隐私目录）、`LOCATION_DATA`（精确位置/定位）。
+- **防注入铁律**：`PrivacyShield.parseUserPromptGrants` **仅扫描用户本人的直接输入**，绝不解析网页、通知或文件等工具返回值。
+- **底层硬保护**：禁止 `phone_action` 模拟点击 PocketAgent 自身界面（强制引导用 `app_control`）；`local_shell` 与 `PathSecurityValidator` 硬拦截 `/system`、`/data/data`、`Android/data`、`shared_prefs`、`pocket_agent.db`、`.trash`（4 档开放用户隐藏目录如 `.obsidian` 写入）。
+- **绝不物理盲删文件**：`file_organize` 的 `TRASH` 动作仅移动至应用内置回收站 `.trash/<batchId>/`，支持 7 天内一键撤销。
+- **绝不暴露 API Key**：`app_control` 永远不提供读取、打印或修改 API Key 的能力，且禁止通过工具删除模型配置。
+
+### 新增四大原生底层工具
+| 工具名 | 核心动作 | 作用 |
+| :--- | :--- | :--- |
+| `device_control` | `get_status` / `set_volume` / `set_ringer_mode` / `set_dnd` / `media_control` / `set_torch` / `vibrate` / `set_brightness` / `set_screen_timeout` / `open_quick_panel` / `global_action` / `get_location` / `battery_optimization` | Android 硬件与系统一步直控 |
+| `app_manager` | `list_apps` / `app_info` / `launch_app` / `dial_phone` / `compose_sms` / `compose_email` / `navigate_map` | 独立应用管理与通信/导航直达（不依赖 Phone Use） |
+| `media_store` | `query_recent` / `storage_info` | 毫秒级查最新照片/截图/视频/录音与剩余空间 |
+| `local_shell` | `command` / `workingDir` / `timeoutSec` | 内置 `/system/bin/sh`（Toybox）终端执行，受档位与隐私护盾双重管控 |
+
+*(同时增强：`system_calendar_alarm` 支持静默闹钟 `EXTRA_SKIP_UI=true` 与 `type=TIMER` 倒计时器；`search_contacts` 新增 `action=create` 新建联系人。)*
 
 ---
 
@@ -153,7 +164,7 @@
 
 ---
 
-## 3. 全量内置工具参考（共 12 个）
+## 3. 全量内置工具参考（共 20 个）
 
 ### 3.1 文件工具箱（常驻）
 
@@ -161,18 +172,26 @@
 | :--- | :--- | :--- | :--- |
 | `list_directory` | `READ_ONLY` | `path`, `sortBy(time/name/size)`, `limit`, `offset` | 浏览公共目录（支持 `Download`/`Documents`/`WeiXin`/`截图` 快捷名） |
 | `search_files` | `READ_ONLY` | `query`, `extensions[]`, `dateFrom`, `dateTo`, `searchOcr`, `limit` | 联合检索 Room FTS 全文索引（含 OCR 缓存）+ `MediaStore` + 常用目录 |
-| `read_file_content` | `READ_ONLY` | `path`, `startOffset`, `maxChars` | 分页读取 TXT/MD/CSV/PDF（PDFBox）/DOCX/XLSX（原生 ZIP+SAX） |
+| `read_file_content` | `READ_ONLY` | `path`, `zipEntry`, `startOffset`, `maxChars` | 分页读取 TXT/MD/CSV/PDF/DOCX/XLSX/**PPTX/ZIP 列表或条目** |
 | `ocr_image` | `READ_ONLY` | `paths[]`（最多 10 张） | 缓存命中 0ms → 内置 ML Kit 离线中文 OCR（0 Token）→ 可选 Vision API 兜底 |
-| `file_organize` | `CONFIRM_REQUIRED` | `operations[]` (`id`, `action`: `RENAME/MOVE/TRASH/MKDIR`, `sourcePath`, `targetPath`) | 批量文件整理；弹出 Diff 勾选确认卡片，记录批次日志支持一键撤销 |
+| `file_organize` | `CONFIRM_REQUIRED` | `operations[]` (`id`, `action`: `RENAME/MOVE/TRASH/MKDIR/UNZIP`, `sourcePath`, `targetPath`) | 批量文件整理与安全解压 ZIP（防 Zip-Slip 与炸弹上限）；支持一键撤销 |
+| `edit_text_file` | 动态分级（`append`/`prepend` 为 `SAFE_WRITE`，`replace`/`overwrite` 为 `CONFIRM_REQUIRED`） | `action`, `path`, `content`, `oldText`, `newText`, `replaceAll` | 编辑已有文本/Markdown 笔记，修改前自动备份进内置回收站支持一键撤销 |
+| `transcribe_audio` | `READ_ONLY` | `path`, `model`, `language` | 复用 OpenAI 兼容 `/audio/transcriptions` 转写本地录音（≤25MB） |
 | `export_document` | `SAFE_WRITE` | `fileName`, `format(md/csv/txt)`, `content`, `targetDir` | 导出文档至 `Documents/PocketAgent/`，返回路径供 UI 提供「打开/分享」按钮 |
 
 ### 3.2 系统与自我工具（常驻）
 
 | 工具名 | 风险级别 | 核心参数 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `system_action` | 动态分级 | `action` (`open_file`/`open_url`/`open_settings`/`device_status`/`clipboard_read`/`clipboard_write`/`share_content`), `path`, `url`, `panel`, `text`, `packageName` | Android 原生 Intent/Manager 一步直达；`device_status` 内置返回 `currentTime` 精确时间（使 System Prompt 保持静态以最大化 KV-Cache 命中）；硬拦截 `file:`/`content:`/`javascript:`/`intent:` 危险链接 |
-| `system_calendar_alarm` | `SAFE_WRITE` | `type(CALENDAR/ALARM)`, `title`, `startTimeIso`, `endTimeIso`, `remindMinutesBefore` | 写入系统日历（无权限时降级打开预填编辑页）或拉起闹钟设置 |
-| `save_memory` | `SAFE_WRITE` | `action(SAVE/DELETE)`, `category(preference/folder_rule/fact)`, `content` | 读写用户长期偏好与归档习惯记忆（自动去重） |
+| `web_browser` | 动态分级（`click`/`type`/`download` 为 `SAFE_WRITE`，其余 `READ_ONLY`） | `action` (`search`/`open`/`read_page`/`click`/`type`/`scroll`/`back`/`forward`/`reload`/`download`/`screenshot_vision`/`show`/`hide`/`status`), `query`, `engine`, `url`, `elementId`, `text`, `submit`, `direction`, `startOffset`, `maxChars`, `fileName`, `prompt` | **内置 `WebView` 微型浏览器**（JS 渲染、默认必应搜索、系统 `DownloadManager` 下载、网页截屏交 Vision 模型分析/OCR 兜底、可视化接管窗口） |
+| `scheduled_task` | 动态分级（`list` 为 `READ_ONLY`，`delete` 为 `CONFIRM_REQUIRED`，其余 `SAFE_WRITE`） | `action` (`list`/`create`/`toggle`/`delete`/`run_now`), `id`, `name`, `prompt`, `scheduleKind` (`ONCE`/`DAILY`/`WEEKLY`/`INTERVAL_HOURS`), `delayMinutes`, `hour`, `minute`, `daysOfWeek[]`, `intervalHours`, `enabled` | **后台定时与周期自动化任务**（基于 `WorkManager`）；到点使用非交互工具在后台执行并写入新会话与系统通知 |
+| `search_contacts` | `READ_ONLY` | `query`, `limit` | 只读检索手机通讯录联系人号码与邮箱 |
+| `read_notifications` | `READ_ONLY` | `query`, `appFilter`, `hours`, `limit` | 读取本机 `NotificationInboxService` 端侧 48h 通知摘要 |
+| `calculate_data` | `READ_ONLY` | `action` (`eval`/`date_math`/`csv_stats`), `expression`, `op`, `date`, `date2`, `amount`, `path`, `csvText`, `valueColumn`, `groupBy` | 精确数学表达式、ISO 日期计算与 CSV 求和/均值/分组统计 |
+| `manage_plan` | `READ_ONLY` | `goal`, `steps[]` | 在对话流展示实时可视化多步任务进度清单 |
+| `system_action` | 动态分级 | `action` (`open_file`/`open_url`/`open_settings`/`device_status`/`clipboard_read`/`clipboard_write`/`share_content`/`speak_text`/`stop_speaking`), `path`, `url`, `panel`, `text`, `packageName` | Android 原生 Intent/Manager/TTS 一步直达 |
+| `system_calendar_alarm` | 动态分级（`list` 为 `READ_ONLY`，`delete` 为 `CONFIRM_REQUIRED`，其余 `SAFE_WRITE`） | `action` (`create`/`list`/`update`/`delete`), `type`, `eventId`, `title`, `startTimeIso`, `endTimeIso`, `location`, `description`, `remindMinutesBefore` | 查询/创建/修改/删除系统日历日程或拉起闹钟设置 |
+| `save_memory` | 动态分级（`SEARCH` 为 `READ_ONLY`，其余 `SAFE_WRITE`） | `action(SAVE/SEARCH/DELETE)`, `category(preference/folder_rule/fact)`, `content` | 读写/按相关性检索个人记忆（自动合并相近重复项） |
 | `app_control` | 动态分级 | 见第 2 节 | 查看与操控 PocketAgent 自身状态与设置（绝不暴露 API Key） |
 
 ### 3.3 Phone Use 跨 App 操控（仅在开启 Phone Use 时暴露）
@@ -209,7 +228,26 @@
 
 ---
 
-## 6. 开发者扩展新工具指南
+## 6. 外接插件接口（Skills · MCP · HTTP）
+
+入口：**左侧抽屉底部 → 设置 → 权限与工具 → 外接插件（Skill · MCP · HTTP）**。配置保存于 `filesDir/plugins/plugins_config.json`，鉴权 Token 经 `AndroidKeyStore`（`SecurePrefs`）加密存储，且**严禁覆盖/遮蔽任何内置工具名**。
+
+| 插件类型 | 动态工具名 | 协议/格式 | 风险控制 |
+| :--- | :--- | :--- | :--- |
+| **Skill（按需）** | `use_skill`（仅在有启用按需 Skill 时暴露） | `SKILL.md` / `.md`（可选 YAML frontmatter：`name`、`description`、`activation: always`）；支持 SAF 导入或扫描 `Documents/PocketAgent/skills/` | `READ_ONLY`，系统提示词末尾仅放 1 行摘要 |
+| **Skill（常驻）** | 无（注入提示词末尾） | 同上，`activation: always` | 保留静态前缀，不破坏 KV-Cache |
+| **MCP 服务** | `mcp__<service>__<tool>`（最长 64 字符） | **Streamable HTTP (`2025-03-26`)** + 自动回退 **Legacy HTTP+SSE (`2024-11-05`)**，支持 `Mcp-Session-Id` 与鉴权 Header | 可按服务配置默认 `CONFIRM_REQUIRED` / `SAFE_WRITE` / `READ_ONLY` |
+| **HTTP / Webhook** | `ext__<slug>` | `GET` / `POST` / `PUT` / `DELETE`；支持 `{{param}}` URL 模板替换、GET 查询参数与 JSON Body | 同上，报错自动脱敏鉴权密钥 |
+
+### 输入栏快捷控制（模型 · 推理等级 · 上下文窗口环）
+位于对话页输入栏 **`+`（添加附件）按钮右侧**，点击直接弹出锚定在输入栏上方的悬浮浮层（不再在顶栏重复放模型下拉）：
+- **一体化 `[ 模型 · 推理等级 ⌄ ]` 胶囊**：浮层内含模型快速切换与刷新、5 档金属质感 **`推理等级`（`reasoning_effort`）** 拖动/点击滑杆（`关 none` / `低 low` / `中 medium` / `高 high` / `极高 xhigh`；已移除冗余「默认」档，服务端返回 HTTP 400/422 不支持该字段时自动无感去掉参数重试一次）。
+- **实时 `[ ◔ XX% ]` 上下文窗口环胶囊**：显示当前上下文占用比例圆环与百分比/上限，点击直达上下文窗口与压缩面板：支持 **`立即压缩上下文（/compact）`**、用户自选 **`自动压缩阈值`**（`仅手动` / `60%` / `70%` / `80%` / `90%` / 自定义 `40~95%`）、7 档窗口滑杆（`自动（跟随模型）` / `4K~128K` 或自定义 `≥ 2000` Tokens）及最新缓存命中率。
+- **`+` 附件菜单**：支持 **相册选图**、**拍照识图**（视觉模型直发 `image_url`，纯文本模型自动走端侧离线 ML Kit OCR 兜底）与 **选择文件**。
+
+---
+
+## 7. 开发者扩展新工具指南
 
 1. 在 `app/src/main/java/com/pocketagent/tools/` 下新建类实现 `AgentTool`（声明 `name`、`description`、`parametersSchema`、`riskLevel`、`evaluateRiskLevel`、`execute`）。
 2. 如需纯 JVM 单测，参照 `AppControlDelegate` / `MemoryStore` 将 Android 依赖抽为接口。

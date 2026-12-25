@@ -17,7 +17,8 @@ class LocalOnDeviceProvider(
 
     override fun streamChat(
         messages: List<AgentMessage>,
-        tools: List<ToolDefinition>
+        tools: List<ToolDefinition>,
+        reasoningEffort: String?
     ): Flow<LlmStreamEvent> = flow {
         val path = profile.localModelPath?.trim()
         if (path.isNullOrBlank() || !File(path).exists()) {

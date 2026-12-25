@@ -66,6 +66,95 @@ object OfficeXmlParser {
         return sb.toString().trim()
     }
 
+    fun extractPptxText(inputStream: InputStream, maxChars: Int = 20_000): String {
+        val slides = sortedMapOf<Int, ByteArray>()
+        var fallbackIdx = 10_000
+        ZipInputStream(inputStream).use { zip ->
+            var entry = zip.nextEntry
+            while (entry != null) {
+                val name = entry.name
+                if (name.startsWith("ppt/slides/slide") && name.endsWith(".xml")) {
+                    val num = name.substringAfter("ppt/slides/slide").removeSuffix(".xml").toIntOrNull()
+                        ?: (fallbackIdx++)
+                    slides[num] = zip.readBytes()
+                }
+                entry = zip.nextEntry
+            }
+        }
+        val sb = StringBuilder()
+        for ((slideNum, bytes) in slides) {
+            if (sb.length >= maxChars) break
+            sb.appendLine("### 第 $slideNum 页")
+            parseDrawingTextXml(bytes.inputStream(), sb, maxChars)
+            sb.appendLine()
+        }
+        return sb.toString().trim()
+    }
+
+    fun listZipEntries(inputStream: InputStream, maxEntries: Int = 100): List<String> {
+        val entries = mutableListOf<String>()
+        ZipInputStream(inputStream).use { zip ->
+            var entry = zip.nextEntry
+            while (entry != null && entries.size < maxEntries) {
+                val name = entry.name
+                if (!entry.isDirectory && !name.contains("..") && !name.startsWith("/")) {
+                    val sizeKb = if (entry.size > 0) "${(entry.size / 1024.0).coerceAtLeast(0.1).let { String.format(java.util.Locale.US, "%.1f", it) }} KB" else "未知大小"
+                    entries += "$name ($sizeKb)"
+                }
+                entry = zip.nextEntry
+            }
+        }
+        return entries
+    }
+
+    fun extractZipEntryText(inputStream: InputStream, entryName: String, maxChars: Int = 20_000): String? {
+        val target = entryName.trim().replace('\\', '/')
+        if (target.isEmpty() || target.contains("..") || target.startsWith("/")) return null
+        ZipInputStream(inputStream).use { zip ->
+            var entry = zip.nextEntry
+            while (entry != null) {
+                if (!entry.isDirectory && entry.name.replace('\\', '/') == target) {
+                    val ext = target.substringAfterLast('.', "").lowercase()
+                    return when (ext) {
+                        "docx" -> extractDocxText(NonClosingInputStream(zip), maxChars)
+                        "xlsx" -> extractXlsxText(NonClosingInputStream(zip), maxChars)
+                        "pptx" -> extractPptxText(NonClosingInputStream(zip), maxChars)
+                        else -> {
+                            val bytes = zip.readBytes()
+                            String(bytes, Charsets.UTF_8).take(maxChars)
+                        }
+                    }
+                }
+                entry = zip.nextEntry
+            }
+        }
+        return null
+    }
+
+    private fun parseDrawingTextXml(stream: InputStream, out: StringBuilder, maxChars: Int) {
+        val handler = object : DefaultHandler() {
+            private var inText = false
+
+            override fun startElement(uri: String?, localName: String?, qName: String, attributes: Attributes?) {
+                if (qName == "a:t" || qName == "t") inText = true
+            }
+
+            override fun characters(ch: CharArray, start: Int, length: Int) {
+                if (inText) appendLimited(out, String(ch, start, length), maxChars)
+            }
+
+            override fun endElement(uri: String?, localName: String?, qName: String) {
+                when (qName) {
+                    "a:t", "t" -> inText = false
+                    "a:p", "p" -> appendLimited(out, "\n", maxChars)
+                }
+            }
+        }
+        runCatching {
+            newSafeSaxParser().parse(stream, handler)
+        }.onFailure { if (it !is StopParsingException) throw it }
+    }
+
     private fun newSafeSaxParser() = SAXParserFactory.newInstance().apply {
         isNamespaceAware = false
         runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }

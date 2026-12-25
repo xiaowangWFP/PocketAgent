@@ -50,7 +50,8 @@ class OpenAiCompatibleProvider(
 
     override fun streamChat(
         messages: List<AgentMessage>,
-        tools: List<ToolDefinition>
+        tools: List<ToolDefinition>,
+        reasoningEffort: String?
     ): Flow<LlmStreamEvent> = callbackFlow {
         val baseUrl = profile.baseUrl?.trim()?.trimEnd('/')
         if (baseUrl.isNullOrBlank()) {
@@ -60,26 +61,11 @@ class OpenAiCompatibleProvider(
         }
 
         val useNativeTools = profile.capabilities.supportsToolCalling && tools.isNotEmpty()
-        val requestBodyJson = buildChatRequestBody(
-            messages = messages,
-            tools = tools,
-            useNativeTools = useNativeTools,
-            stream = true
-        )
-
-        val requestBuilder = Request.Builder()
-            .url("$baseUrl/chat/completions")
-            .header("Accept", "text/event-stream")
-            .post(requestBodyJson.toString().toRequestBody(jsonMediaType))
-
-        if (!apiKey.isNullOrBlank()) {
-            requestBuilder.header("Authorization", "Bearer $apiKey")
-        }
-
         val toolBuffers = linkedMapOf<Int, ToolCallAccumulator>()
         val toolCallsEmitted = AtomicBoolean(false)
         val finished = AtomicBoolean(false)
         val fallbackBuffer = StringBuilder()
+        val activeSource = java.util.concurrent.atomic.AtomicReference<EventSource?>(null)
 
         fun flushToolCallsIfPending() {
             if (toolBuffers.isEmpty()) return
@@ -116,126 +102,154 @@ class OpenAiCompatibleProvider(
             close()
         }
 
-        val listener = object : EventSourceListener() {
-            override fun onEvent(
-                eventSource: EventSource,
-                id: String?,
-                type: String?,
-                data: String
-            ) {
-                val payload = data.trim()
-                if (payload.isEmpty()) return
-                if (payload == "[DONE]") {
-                    completeStream()
-                    return
-                }
+        fun launchStream(effort: String?, isRetry: Boolean) {
+            val requestBodyJson = buildChatRequestBody(
+                messages = messages,
+                tools = tools,
+                useNativeTools = useNativeTools,
+                stream = true,
+                reasoningEffort = effort
+            )
+            val requestBuilder = Request.Builder()
+                .url("$baseUrl/chat/completions")
+                .header("Accept", "text/event-stream")
+                .post(requestBodyJson.toString().toRequestBody(jsonMediaType))
+            if (!apiKey.isNullOrBlank()) {
+                requestBuilder.header("Authorization", "Bearer $apiKey")
+            }
 
-                val root = runCatching { json.parseToJsonElement(payload).jsonObject }
-                    .getOrNull() ?: return
-
-                val errorObj = root["error"]?.let { it as? JsonObject }
-                if (errorObj != null) {
-                    val msg = errorObj["message"]?.jsonPrimitive?.contentOrNull ?: errorObj.toString()
-                    val code = errorObj["code"]?.jsonPrimitive?.contentOrNull ?: "API_ERROR"
-                    if (finished.compareAndSet(false, true)) {
-                        trySend(LlmStreamEvent.Error(code, msg, retryable = false))
-                        close()
-                    }
-                    return
-                }
-
-                val usageObj = root["usage"] as? JsonObject
-                if (usageObj != null) {
-                    val prompt = usageObj["prompt_tokens"]?.jsonPrimitive?.intOrNull ?: 0
-                    val completion = usageObj["completion_tokens"]?.jsonPrimitive?.intOrNull ?: 0
-                    val detailsObj = usageObj["prompt_tokens_details"] as? JsonObject
-                    val cacheHit = usageObj["prompt_cache_hit_tokens"]?.jsonPrimitive?.intOrNull
-                        ?: detailsObj?.get("cached_tokens")?.jsonPrimitive?.intOrNull
-                        ?: -1
-                    val cacheMiss = usageObj["prompt_cache_miss_tokens"]?.jsonPrimitive?.intOrNull
-                        ?: if (cacheHit >= 0 && prompt >= cacheHit) (prompt - cacheHit).coerceAtLeast(0) else -1
-                    if (prompt > 0 || completion > 0) {
-                        trySend(LlmStreamEvent.Usage(prompt, completion, cacheHit, cacheMiss))
-                    }
-                }
-
-                val choices = root["choices"] as? JsonArray ?: return
-                val firstChoice = choices.firstOrNull() as? JsonObject ?: return
-                val delta = firstChoice["delta"] as? JsonObject
-
-                if (delta != null) {
-                    val reasoning = delta["reasoning_content"]?.jsonPrimitive?.contentOrNull
-                        ?: delta["reasoning"]?.jsonPrimitive?.contentOrNull
-                    if (!reasoning.isNullOrEmpty()) {
-                        trySend(LlmStreamEvent.ReasoningDelta(reasoning))
+            val listener = object : EventSourceListener() {
+                override fun onEvent(
+                    eventSource: EventSource,
+                    id: String?,
+                    type: String?,
+                    data: String
+                ) {
+                    val payload = data.trim()
+                    if (payload.isEmpty()) return
+                    if (payload == "[DONE]") {
+                        completeStream()
+                        return
                     }
 
-                    val content = delta["content"]?.jsonPrimitive?.contentOrNull
-                    if (!content.isNullOrEmpty()) {
-                        if (!useNativeTools && tools.isNotEmpty()) {
-                            fallbackBuffer.append(content)
-                        } else {
-                            trySend(LlmStreamEvent.TextDelta(content))
+                    val root = runCatching { json.parseToJsonElement(payload).jsonObject }
+                        .getOrNull() ?: return
+
+                    val errorObj = root["error"]?.let { it as? JsonObject }
+                    if (errorObj != null) {
+                        val msg = errorObj["message"]?.jsonPrimitive?.contentOrNull ?: errorObj.toString()
+                        val code = errorObj["code"]?.jsonPrimitive?.contentOrNull ?: "API_ERROR"
+                        if (finished.compareAndSet(false, true)) {
+                            trySend(LlmStreamEvent.Error(code, msg, retryable = false))
+                            close()
+                        }
+                        return
+                    }
+
+                    val usageObj = root["usage"] as? JsonObject
+                    if (usageObj != null) {
+                        val prompt = usageObj["prompt_tokens"]?.jsonPrimitive?.intOrNull ?: 0
+                        val completion = usageObj["completion_tokens"]?.jsonPrimitive?.intOrNull ?: 0
+                        val detailsObj = usageObj["prompt_tokens_details"] as? JsonObject
+                        val cacheHit = usageObj["prompt_cache_hit_tokens"]?.jsonPrimitive?.intOrNull
+                            ?: detailsObj?.get("cached_tokens")?.jsonPrimitive?.intOrNull
+                            ?: -1
+                        val cacheMiss = usageObj["prompt_cache_miss_tokens"]?.jsonPrimitive?.intOrNull
+                            ?: if (cacheHit >= 0 && prompt >= cacheHit) (prompt - cacheHit).coerceAtLeast(0) else -1
+                        if (prompt > 0 || completion > 0) {
+                            trySend(LlmStreamEvent.Usage(prompt, completion, cacheHit, cacheMiss))
                         }
                     }
 
-                    val toolCallsDelta = delta["tool_calls"] as? JsonArray
-                    if (toolCallsDelta != null) {
-                        for (element in toolCallsDelta) {
-                            val tcObj = element as? JsonObject ?: continue
-                            val idx = tcObj["index"]?.jsonPrimitive?.intOrNull ?: 0
-                            val acc = toolBuffers.getOrPut(idx) { ToolCallAccumulator() }
-                            val tcId = tcObj["id"]?.jsonPrimitive?.contentOrNull
-                            if (!tcId.isNullOrEmpty()) acc.id = tcId
+                    val choices = root["choices"] as? JsonArray ?: return
+                    val firstChoice = choices.firstOrNull() as? JsonObject ?: return
+                    val delta = firstChoice["delta"] as? JsonObject
 
-                            val fnObj = tcObj["function"] as? JsonObject
-                            if (fnObj != null) {
-                                val fnName = fnObj["name"]?.jsonPrimitive?.contentOrNull
-                                if (!fnName.isNullOrEmpty()) acc.name += fnName
-                                val fnArgs = fnObj["arguments"]?.jsonPrimitive?.contentOrNull
-                                if (!fnArgs.isNullOrEmpty()) acc.args.append(fnArgs)
+                    if (delta != null) {
+                        val reasoning = delta["reasoning_content"]?.jsonPrimitive?.contentOrNull
+                            ?: delta["reasoning"]?.jsonPrimitive?.contentOrNull
+                        if (!reasoning.isNullOrEmpty()) {
+                            trySend(LlmStreamEvent.ReasoningDelta(reasoning))
+                        }
+
+                        val content = delta["content"]?.jsonPrimitive?.contentOrNull
+                        if (!content.isNullOrEmpty()) {
+                            if (!useNativeTools && tools.isNotEmpty()) {
+                                fallbackBuffer.append(content)
+                            } else {
+                                trySend(LlmStreamEvent.TextDelta(content))
+                            }
+                        }
+
+                        val toolCallsDelta = delta["tool_calls"] as? JsonArray
+                        if (toolCallsDelta != null) {
+                            for (element in toolCallsDelta) {
+                                val tcObj = element as? JsonObject ?: continue
+                                val idx = tcObj["index"]?.jsonPrimitive?.intOrNull ?: 0
+                                val acc = toolBuffers.getOrPut(idx) { ToolCallAccumulator() }
+                                val tcId = tcObj["id"]?.jsonPrimitive?.contentOrNull
+                                if (!tcId.isNullOrEmpty()) acc.id = tcId
+
+                                val fnObj = tcObj["function"] as? JsonObject
+                                if (fnObj != null) {
+                                    val fnName = fnObj["name"]?.jsonPrimitive?.contentOrNull
+                                    if (!fnName.isNullOrEmpty()) acc.name += fnName
+                                    val fnArgs = fnObj["arguments"]?.jsonPrimitive?.contentOrNull
+                                    if (!fnArgs.isNullOrEmpty()) acc.args.append(fnArgs)
+                                }
                             }
                         }
                     }
+
+                    val finishReason = firstChoice["finish_reason"]?.jsonPrimitive?.contentOrNull
+                    if (finishReason == "tool_calls") {
+                        flushToolCallsIfPending()
+                    }
                 }
 
-                val finishReason = firstChoice["finish_reason"]?.jsonPrimitive?.contentOrNull
-                if (finishReason == "tool_calls") {
-                    flushToolCallsIfPending()
+                override fun onClosed(eventSource: EventSource) {
+                    completeStream()
+                }
+
+                override fun onFailure(
+                    eventSource: EventSource,
+                    t: Throwable?,
+                    response: Response?
+                ) {
+                    if (finished.get()) return
+                    val code = response?.code
+                    val bodySnippet = runCatching { response?.body?.string()?.take(300) }.getOrNull()
+                    if (!isRetry && !effort.isNullOrBlank() && effort.lowercase() != "default" &&
+                        shouldRetryWithoutReasoningEffort(code, bodySnippet)
+                    ) {
+                        eventSource.cancel()
+                        launchStream(effort = null, isRetry = true)
+                        return
+                    }
+                    if (!finished.compareAndSet(false, true)) return
+                    val errCode = if (code != null) "HTTP_$code" else "NETWORK_ERROR"
+                    val message = when {
+                        code != null && !bodySnippet.isNullOrBlank() -> "HTTP $code: $bodySnippet"
+                        code != null -> "HTTP $code: ${response.message}"
+                        t is IOException -> "网络连接失败：${t.message ?: "无法连接到模型服务"}"
+                        else -> t?.message ?: "未知网络错误"
+                    }
+                    val retryable = code == 429 || (code != null && code >= 500) || t is IOException
+                    trySend(LlmStreamEvent.Error(errCode, sanitizeMessage(message), retryable))
+                    close()
                 }
             }
 
-            override fun onClosed(eventSource: EventSource) {
-                completeStream()
-            }
-
-            override fun onFailure(
-                eventSource: EventSource,
-                t: Throwable?,
-                response: Response?
-            ) {
-                if (!finished.compareAndSet(false, true)) return
-                val code = response?.code
-                val bodySnippet = runCatching { response?.body?.string()?.take(300) }.getOrNull()
-                val errCode = if (code != null) "HTTP_$code" else "NETWORK_ERROR"
-                val message = when {
-                    code != null && !bodySnippet.isNullOrBlank() -> "HTTP $code: $bodySnippet"
-                    code != null -> "HTTP $code: ${response.message}"
-                    t is IOException -> "网络连接失败：${t.message ?: "无法连接到模型服务"}"
-                    else -> t?.message ?: "未知网络错误"
-                }
-                val retryable = code == 429 || (code != null && code >= 500) || t is IOException
-                trySend(LlmStreamEvent.Error(errCode, sanitizeMessage(message), retryable))
-                close()
-            }
+            val src = EventSources.createFactory(httpClient)
+                .newEventSource(requestBuilder.build(), listener)
+            activeSource.set(src)
         }
 
-        val eventSource = EventSources.createFactory(httpClient)
-            .newEventSource(requestBuilder.build(), listener)
+        launchStream(effort = reasoningEffort, isRetry = false)
 
         awaitClose {
             finished.set(true)
-            eventSource.cancel()
+            activeSource.get()?.cancel()
         }
     }
 
@@ -395,7 +409,8 @@ class OpenAiCompatibleProvider(
         messages: List<AgentMessage>,
         tools: List<ToolDefinition>,
         useNativeTools: Boolean,
-        stream: Boolean
+        stream: Boolean,
+        reasoningEffort: String? = null
     ): JsonObject {
         val adjustedMessages = if (!useNativeTools && tools.isNotEmpty()) {
             val instruction = PromptToolFallback.buildToolsInstruction(tools)
@@ -410,11 +425,16 @@ class OpenAiCompatibleProvider(
         } else {
             messages
         }
+        val normalizedEffort = reasoningEffort?.trim()?.lowercase()
+            ?.takeIf { it.isNotEmpty() && it != "default" }
 
         return buildJsonObject {
             put("model", profile.modelId)
             put("stream", stream)
             put("temperature", profile.temperature.toDouble())
+            if (normalizedEffort != null) {
+                put("reasoning_effort", normalizedEffort)
+            }
             put(
                 "messages",
                 buildJsonArray {
@@ -478,6 +498,29 @@ class OpenAiCompatibleProvider(
                         }
                     }
                 )
+            } else if (msg.role == "user" && !msg.imageBase64List.isNullOrEmpty()) {
+                put(
+                    "content",
+                    buildJsonArray {
+                        if (msg.content.isNotBlank()) {
+                            add(buildJsonObject {
+                                put("type", "text")
+                                put("text", msg.content)
+                            })
+                        }
+                        for (b64 in msg.imageBase64List) {
+                            add(buildJsonObject {
+                                put("type", "image_url")
+                                put(
+                                    "image_url",
+                                    buildJsonObject {
+                                        put("url", "data:image/jpeg;base64,$b64")
+                                    }
+                                )
+                            })
+                        }
+                    }
+                )
             } else {
                 put("content", msg.content)
                 if (msg.role == "tool" && !msg.toolCallId.isNullOrBlank()) {
@@ -492,5 +535,30 @@ class OpenAiCompatibleProvider(
     private fun sanitizeMessage(raw: String): String {
         val secret = apiKey?.takeIf { it.length >= 8 } ?: return raw
         return raw.replace(secret, "***")
+    }
+
+    companion object {
+        private val VISION_MODEL_TOKENS = listOf(
+            "gpt-4o", "gpt-4.1", "gpt-4.5", "gpt-5",
+            "claude-3", "claude-4", "claude-5",
+            "gemini", "qwen-vl", "qwen2.5-vl", "qwen3-vl",
+            "glm-4v", "glm-5", "llama-3.2-vision",
+            "pixtral", "internvl", "omni", "vision", "-vl", "_vl"
+        )
+
+        fun isLikelyVisionModel(modelId: String): Boolean {
+            val lower = modelId.trim().lowercase()
+            if (lower.isEmpty()) return false
+            return VISION_MODEL_TOKENS.any { lower.contains(it) }
+        }
+
+        internal fun shouldRetryWithoutReasoningEffort(httpCode: Int?, body: String?): Boolean {
+            if (httpCode != 400 && httpCode != 422) return false
+            val lower = body?.lowercase().orEmpty()
+            return listOf(
+                "reasoning_effort", "reasoning", "unknown", "unrecognized",
+                "unsupported", "extra_forbidden", "invalid"
+            ).any { lower.contains(it) }
+        }
     }
 }

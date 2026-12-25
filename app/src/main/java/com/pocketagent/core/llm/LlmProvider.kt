@@ -7,7 +7,8 @@ interface LlmProvider {
 
     fun streamChat(
         messages: List<AgentMessage>,
-        tools: List<ToolDefinition>
+        tools: List<ToolDefinition>,
+        reasoningEffort: String? = null
     ): Flow<LlmStreamEvent>
 
     suspend fun testConnection(): ConnectionTestResult

@@ -243,4 +243,101 @@ class OpenAiCompatibleProviderTest {
         assertEquals(400, oaUsage.cacheHitTokens)
         assertEquals(100, oaUsage.cacheMissTokens)
     }
+
+    @Test
+    fun buildChatRequestBody_includesReasoningEffortOnlyWhenExplicit() {
+        val profile = ModelProfile(
+            id = "r1",
+            name = "DS",
+            type = ProviderType.OPENAI_COMPATIBLE,
+            baseUrl = "https://api.example.com/v1",
+            modelId = "deepseek-reasoner"
+        )
+        val provider = OpenAiCompatibleProvider(profile, apiKey = null, httpClient = OkHttpClient())
+        val msgs = listOf(AgentMessage(role = "user", content = "hi"))
+
+        val bodyDefault = provider.buildChatRequestBody(msgs, emptyList(), useNativeTools = false, stream = true, reasoningEffort = "default")
+        assertTrue(!bodyDefault.containsKey("reasoning_effort"))
+
+        val bodyNull = provider.buildChatRequestBody(msgs, emptyList(), useNativeTools = false, stream = true, reasoningEffort = null)
+        assertTrue(!bodyNull.containsKey("reasoning_effort"))
+
+        val bodyHigh = provider.buildChatRequestBody(msgs, emptyList(), useNativeTools = false, stream = true, reasoningEffort = "high")
+        assertEquals("\"high\"", bodyHigh["reasoning_effort"].toString())
+
+        val bodyXHigh = provider.buildChatRequestBody(msgs, emptyList(), useNativeTools = false, stream = true, reasoningEffort = "xhigh")
+        assertEquals("\"xhigh\"", bodyXHigh["reasoning_effort"].toString())
+
+        val bodyNone = provider.buildChatRequestBody(msgs, emptyList(), useNativeTools = false, stream = true, reasoningEffort = "NONE")
+        assertEquals("\"none\"", bodyNone["reasoning_effort"].toString())
+    }
+
+    @Test
+    fun buildChatRequestBody_encodesMultimodalUserImagesAndDetectsVisionModels() {
+        val profile = ModelProfile(
+            id = "v1",
+            name = "Vision",
+            type = ProviderType.OPENAI_COMPATIBLE,
+            baseUrl = "https://api.example.com/v1",
+            modelId = "gpt-4o"
+        )
+        val provider = OpenAiCompatibleProvider(profile, apiKey = null, httpClient = OkHttpClient())
+        val msgs = listOf(
+            AgentMessage(
+                role = "user",
+                content = "分析图表趋势",
+                imageBase64List = listOf("AAAA")
+            )
+        )
+        val body = provider.buildChatRequestBody(msgs, emptyList(), useNativeTools = false, stream = true)
+        val raw = body.toString()
+        assertTrue(raw.contains("\"type\":\"text\""))
+        assertTrue(raw.contains("分析图表趋势"))
+        assertTrue(raw.contains("\"type\":\"image_url\""))
+        assertTrue(raw.contains("data:image/jpeg;base64,AAAA"))
+
+        assertTrue(OpenAiCompatibleProvider.isLikelyVisionModel("gpt-4o"))
+        assertTrue(OpenAiCompatibleProvider.isLikelyVisionModel("gemini-2.5-flash"))
+        assertTrue(OpenAiCompatibleProvider.isLikelyVisionModel("qwen2.5-vl-7b"))
+        assertTrue(!OpenAiCompatibleProvider.isLikelyVisionModel("deepseek-chat"))
+    }
+
+    @Test
+    fun streamChat_retriesOnceWithoutReasoningEffortOnHttp400Unsupported() = runTest {
+        val errBody = """{"error":{"message":"Unknown parameter: reasoning_effort"}}"""
+        server.enqueue(MockResponse().setResponseCode(400).setBody(errBody))
+        val okSse = buildString {
+            appendLine("""data: {"choices":[{"delta":{"content":"retry_ok"}}]}""")
+            appendLine()
+            appendLine("data: [DONE]")
+            appendLine()
+        }
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody(okSse)
+        )
+        val profile = ModelProfile(
+            id = "rt1",
+            name = "Legacy",
+            type = ProviderType.OPENAI_COMPATIBLE,
+            baseUrl = server.url("/v1").toString().trimEnd('/'),
+            modelId = "legacy-chat"
+        )
+        val provider = OpenAiCompatibleProvider(profile, apiKey = null, httpClient = OkHttpClient())
+        val events = provider.streamChat(
+            messages = listOf(AgentMessage(role = "user", content = "hi")),
+            tools = emptyList(),
+            reasoningEffort = "medium"
+        ).toList()
+
+        val text = events.filterIsInstance<LlmStreamEvent.TextDelta>().joinToString("") { it.text }
+        assertEquals("retry_ok", text)
+
+        val firstReqBody = server.takeRequest().body.readUtf8()
+        val secondReqBody = server.takeRequest().body.readUtf8()
+        assertTrue(firstReqBody.contains("\"reasoning_effort\":\"medium\""))
+        assertTrue(!secondReqBody.contains("reasoning_effort"))
+    }
 }

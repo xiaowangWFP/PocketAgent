@@ -456,6 +456,36 @@ object AppIcons {
         }
     }
 
+    val Globe: ImageVector by lazy {
+        strokeIcon("Globe", width = 1.8f) {
+            moveTo(21f, 12f)
+            arcTo(9f, 9f, 0f, true, true, 3f, 12f)
+            arcTo(9f, 9f, 0f, true, true, 21f, 12f)
+            moveTo(3.5f, 9f); horizontalLineTo(20.5f)
+            moveTo(3.5f, 15f); horizontalLineTo(20.5f)
+            moveTo(12f, 3f)
+            curveTo(14.8f, 6.2f, 14.8f, 17.8f, 12f, 21f)
+            moveTo(12f, 3f)
+            curveTo(9.2f, 6.2f, 9.2f, 17.8f, 12f, 21f)
+        }
+    }
+
+    val Volume: ImageVector by lazy {
+        strokeIcon("Volume", width = 1.85f) {
+            moveTo(11f, 5f)
+            lineTo(6f, 9f)
+            horizontalLineTo(3f)
+            verticalLineTo(15f)
+            horizontalLineTo(6f)
+            lineTo(11f, 19f)
+            close()
+            moveTo(15.5f, 8.5f)
+            curveTo(17.2f, 10.2f, 17.2f, 13.8f, 15.5f, 15.5f)
+            moveTo(18.5f, 6f)
+            curveTo(21.4f, 8.9f, 21.4f, 15.1f, 18.5f, 18f)
+        }
+    }
+
     private fun strokeIcon(
         name: String,
         width: Float,

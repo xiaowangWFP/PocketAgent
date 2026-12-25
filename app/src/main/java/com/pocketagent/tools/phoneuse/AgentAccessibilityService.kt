@@ -176,18 +176,23 @@ class AgentAccessibilityService : AccessibilityService() {
         }
     }
 
-    suspend fun inputText(nodeId: Int, text: String, submit: Boolean = false): Result<String> {
+    suspend fun inputText(
+        nodeId: Int,
+        text: String,
+        submit: Boolean = false,
+        allowPassword: Boolean = false
+    ): Result<String> {
         val target = lastNodeMap[nodeId]
             ?: return Result.failure(IllegalArgumentException("未找到节点 [$nodeId]，请先调用 phone_get_screen 刷新界面。"))
-        if (target.isPassword) {
-            return Result.failure(SecurityException("安全红线：禁止向密码框输入内容"))
+        if (target.isPassword && !allowPassword) {
+            return Result.failure(SecurityException("隐私护盾已屏蔽密码框：请在 4 档无限制模式提示词中明确提及「密码」"))
         }
         val root = resolveActiveAppRoot()
             ?: return Result.failure(IllegalStateException("无法获取当前窗口根节点"))
         val liveNode = findMatchingNode(root, target)
             ?: return Result.failure(IllegalStateException("界面已变化，未能定位节点 [$nodeId]，请重新调用 phone_get_screen"))
-        if (liveNode.isPassword) {
-            return Result.failure(SecurityException("安全红线：禁止向密码框输入内容"))
+        if (liveNode.isPassword && !allowPassword) {
+            return Result.failure(SecurityException("隐私护盾已屏蔽密码框：请在 4 档无限制模式提示词中明确提及「密码」"))
         }
 
         // Ensure focus before text injection
@@ -201,8 +206,8 @@ class AgentAccessibilityService : AccessibilityService() {
         }
 
         val focusedNode = resolveActiveAppRoot()?.let { findMatchingNode(it, target) } ?: liveNode
-        if (focusedNode.isPassword) {
-            return Result.failure(SecurityException("安全红线：禁止向密码框输入内容"))
+        if (focusedNode.isPassword && !allowPassword) {
+            return Result.failure(SecurityException("隐私护盾已屏蔽密码框：请在 4 档无限制模式提示词中明确提及「密码」"))
         }
 
         val args = Bundle().apply {
@@ -213,7 +218,7 @@ class AgentAccessibilityService : AccessibilityService() {
 
         // Clipboard paste fallback for custom EditText / WebView / WeChat inputs
         if (!ok) {
-            ok = pasteViaClipboard(target, text)
+            ok = pasteViaClipboard(target, text, allowPassword)
             if (ok) {
                 method = "剪贴板粘贴"
             }
@@ -239,7 +244,11 @@ class AgentAccessibilityService : AccessibilityService() {
         return Result.success("已通过 $method 向 [${target.id}] 输入文本（${text.length} 字符）$submitSuffix")
     }
 
-    private suspend fun pasteViaClipboard(target: CompressedUiNode, text: String): Boolean {
+    private suspend fun pasteViaClipboard(
+        target: CompressedUiNode,
+        text: String,
+        allowPassword: Boolean = false
+    ): Boolean {
         return withContext(Dispatchers.Main) {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                 ?: return@withContext false
@@ -247,7 +256,7 @@ class AgentAccessibilityService : AccessibilityService() {
             try {
                 cm.setPrimaryClip(ClipData.newPlainText("pocketagent_input", text))
                 val node = resolveActiveAppRoot()?.let { findMatchingNode(it, target) } ?: return@withContext false
-                if (node.isPassword) return@withContext false
+                if (node.isPassword && !allowPassword) return@withContext false
                 node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
                 val pasted = node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
                 delay(120L)

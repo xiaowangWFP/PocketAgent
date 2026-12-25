@@ -47,7 +47,8 @@ data class AgentMessage(
     val content: String,
     val toolCalls: List<ToolCallRequest>? = null,
     val toolCallId: String? = null,
-    val toolName: String? = null
+    val toolName: String? = null,
+    val imageBase64List: List<String>? = null
 )
 
 sealed interface LlmStreamEvent {

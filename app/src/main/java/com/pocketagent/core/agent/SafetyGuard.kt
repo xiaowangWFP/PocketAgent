@@ -37,7 +37,9 @@ sealed interface ApprovalDecision {
     data class Rejected(val reason: String = "用户取消") : ApprovalDecision
 }
 
-class SafetyGuard {
+class SafetyGuard(
+    private val rejectInteractiveInBackground: Boolean = false
+) {
     private val _pendingApproval = MutableStateFlow<PendingApproval?>(null)
     val pendingApproval: StateFlow<PendingApproval?> = _pendingApproval.asStateFlow()
 
@@ -60,11 +62,54 @@ class SafetyGuard {
         }
     }
 
+    suspend fun checkAndAwaitApproval(
+        tool: AgentTool,
+        args: JsonObject,
+        autoApproveSafeWrite: Boolean,
+        mode: ExecutionMode,
+        grant: TurnPrivacyGrant,
+        isSandboxAction: Boolean = false
+    ): ApprovalDecision {
+        val effectiveRisk = tool.evaluateRiskLevel(args)
+        return when (mode) {
+            ExecutionMode.CHAT_READ_ONLY -> {
+                if (PrivacyShield.isToolActionAllowedInChatReadOnly(tool, args)) {
+                    ApprovalDecision.Approved(null)
+                } else {
+                    ApprovalDecision.Rejected(
+                        "当前为「1 档 · 仅聊天（只读）」，仅支持读取文件与查询信息，禁止执行写入或操作动作。请切换到 2~4 档后重试。"
+                    )
+                }
+            }
+            ExecutionMode.SANDBOX_ASK_OUTSIDE -> {
+                when {
+                    effectiveRisk == RiskLevel.READ_ONLY -> ApprovalDecision.Approved(null)
+                    isSandboxAction && effectiveRisk != RiskLevel.CONFIRM_REQUIRED -> ApprovalDecision.Approved(null)
+                    else -> awaitUserDecision(tool, args, effectiveRisk)
+                }
+            }
+            ExecutionMode.AUTO_DECIDE -> {
+                when {
+                    effectiveRisk == RiskLevel.READ_ONLY -> ApprovalDecision.Approved(null)
+                    grant.taintedByUntrustedSource && PrivacyShield.isSensitiveMutationWhenTainted(tool, args) -> {
+                        awaitUserDecision(tool, args, RiskLevel.CONFIRM_REQUIRED)
+                    }
+                    effectiveRisk == RiskLevel.SAFE_WRITE -> ApprovalDecision.Approved(null)
+                    else -> awaitUserDecision(tool, args, effectiveRisk)
+                }
+            }
+            ExecutionMode.UNRESTRICTED -> ApprovalDecision.Approved(null)
+        }
+    }
+
     private suspend fun awaitUserDecision(
         tool: AgentTool,
         args: JsonObject,
         effectiveRisk: RiskLevel
     ): ApprovalDecision {
+        if (rejectInteractiveInBackground) {
+            return ApprovalDecision.Rejected("后台定时任务不允许弹出交互确认，请改用只读工具或改为人工触发")
+        }
         val previews = runCatching { tool.buildApprovalPreview(args) }.getOrDefault(emptyList())
         val approvalId = "apr_${UUID.randomUUID().toString().take(8)}"
         val deferred = CompletableDeferred<ApprovalDecision>()

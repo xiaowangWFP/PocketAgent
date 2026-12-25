@@ -62,4 +62,36 @@ class OfficeXmlParserTest {
         assertTrue(text.contains("商家\t金额"))
         assertTrue(text.contains("高铁票\t553.0"))
     }
+
+    @Test
+    fun extractPptxText_andZipHelpers_workSafely() {
+        val pptx = ByteArrayOutputStream()
+        ZipOutputStream(pptx).use { zip ->
+            zip.putNextEntry(ZipEntry("ppt/slides/slide2.xml"))
+            zip.write("""<p:sld xmlns:p="http://p" xmlns:a="http://a"><a:p><a:r><a:t>第二页总结</a:t></a:r></a:p></p:sld>""".toByteArray())
+            zip.closeEntry()
+            zip.putNextEntry(ZipEntry("ppt/slides/slide1.xml"))
+            zip.write("""<p:sld xmlns:p="http://p" xmlns:a="http://a"><a:p><a:r><a:t>第一页标题</a:t></a:r></a:p></p:sld>""".toByteArray())
+            zip.closeEntry()
+        }
+        val pptText = OfficeXmlParser.extractPptxText(pptx.toByteArray().inputStream())
+        assertTrue(pptText.indexOf("第 1 页") < pptText.indexOf("第 2 页"))
+        assertTrue(pptText.contains("第一页标题") && pptText.contains("第二页总结"))
+
+        val archive = ByteArrayOutputStream()
+        ZipOutputStream(archive).use { zip ->
+            zip.putNextEntry(ZipEntry("docs/note.txt"))
+            zip.write("你好世界".toByteArray(Charsets.UTF_8))
+            zip.closeEntry()
+            zip.putNextEntry(ZipEntry("../evil.txt"))
+            zip.write("bad".toByteArray(Charsets.UTF_8))
+            zip.closeEntry()
+        }
+        val list = OfficeXmlParser.listZipEntries(archive.toByteArray().inputStream())
+        assertTrue(list.any { it.startsWith("docs/note.txt") })
+        assertTrue(list.none { it.contains("..") })
+        val content = OfficeXmlParser.extractZipEntryText(archive.toByteArray().inputStream(), "docs/note.txt")
+        assertTrue(content == "你好世界")
+        assertTrue(OfficeXmlParser.extractZipEntryText(archive.toByteArray().inputStream(), "../evil.txt") == null)
+    }
 }

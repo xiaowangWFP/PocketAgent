@@ -5,10 +5,15 @@ import com.pocketagent.core.llm.LlmProvider
 import com.pocketagent.core.llm.LlmStreamEvent
 import com.pocketagent.core.llm.ToolCallRequest
 import com.pocketagent.core.llm.ToolStepRecord
+import com.pocketagent.tools.AgentTool
 import com.pocketagent.tools.ToolRegistry
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -49,8 +54,15 @@ class AgentRuntime(
     private val config: AgentRunConfig = AgentRunConfig(),
     private val privacyCheck: suspend (List<String>) -> String? = { null },
     private val autoApproveSafeWriteProvider: suspend () -> Boolean = { false },
-    private val toolFilter: suspend (com.pocketagent.tools.AgentTool) -> Boolean = { true },
-    private val maxStepsProvider: (suspend () -> Int)? = null
+    private val toolFilter: suspend (AgentTool) -> Boolean = { true },
+    private val maxStepsProvider: (suspend () -> Int)? = null,
+    private val reasoningEffortProvider: (suspend () -> String?)? = null,
+    private val contextLimitProvider: (suspend () -> Int)? = null,
+    private val dynamicToolsProvider: (suspend () -> List<AgentTool>)? = null,
+    private val executionModeProvider: (suspend () -> ExecutionMode)? = null,
+    private val privacyDirectoriesProvider: (suspend () -> Set<String>)? = null,
+    private val sandboxChecker: ((AgentTool, JsonObject) -> Boolean)? = null,
+    private val onTurnGrantChanged: ((TurnPrivacyGrant) -> Unit)? = null
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -58,14 +70,19 @@ class AgentRuntime(
         provider: LlmProvider,
         systemPrompt: String,
         historyMessages: List<AgentMessage>,
-        userInput: String
+        userInput: String,
+        userImageBase64List: List<String>? = null
     ): Flow<AgentEvent> = flow {
         val workingMessages = mutableListOf<AgentMessage>()
         if (systemPrompt.isNotBlank()) {
             workingMessages += AgentMessage(role = "system", content = systemPrompt)
         }
         workingMessages += historyMessages
-        val userMsg = AgentMessage(role = "user", content = userInput)
+        val userMsg = AgentMessage(
+            role = "user",
+            content = userInput,
+            imageBase64List = userImageBase64List?.takeIf { it.isNotEmpty() }
+        )
         workingMessages += userMsg
         val deltaStartIndex = workingMessages.size
 
@@ -73,13 +90,64 @@ class AgentRuntime(
         val aggregatedUiMeta = linkedMapOf<String, String>()
         val totalReasoning = StringBuilder()
         val finalAssistantText = StringBuilder()
-        val allowedNames = toolRegistry.all().filter { toolFilter(it) }.map { it.name }.toSet()
-        val toolDefs = toolRegistry.definitions { it.name in allowedNames }
+
+        val mode = executionModeProvider?.invoke()
+        val privDirs = privacyDirectoriesProvider?.invoke().orEmpty()
+        val effectiveMode = mode ?: ExecutionMode.AUTO_DECIDE
+        val unlockedScopes = PrivacyShield.parseUserPromptGrants(userInput, privDirs)
+        var turnGrant = TurnPrivacyGrant(
+            mode = effectiveMode,
+            unlockedScopes = unlockedScopes,
+            taintedByUntrustedSource = false
+        )
+        onTurnGrantChanged?.invoke(turnGrant)
+
+        try {
+            // Merge built-in tools with external plugin tools; built-in names can never be shadowed.
+            val mergedToolMap = linkedMapOf<String, AgentTool>()
+            val builtInTools = toolRegistry.all()
+            val builtInNames = builtInTools.map { it.name }.toSet()
+            for (tool in builtInTools) {
+                mergedToolMap[tool.name] = tool
+            }
+            val dynamicTools = dynamicToolsProvider?.invoke().orEmpty()
+            for (extTool in dynamicTools) {
+                if (extTool.name !in builtInNames && extTool.name !in mergedToolMap) {
+                    mergedToolMap[extTool.name] = extTool
+                }
+            }
+            val allowedTools = mergedToolMap.values.filter { tool ->
+                val baseAllowed = toolFilter(tool)
+                if (!baseAllowed) return@filter false
+                if (mode != null) {
+                    PrivacyShield.isToolExposedInMode(tool, mode, phoneUseEnabled = true)
+                } else {
+                    true
+                }
+            }
+        val toolDefs = allowedTools.map {
+            com.pocketagent.core.llm.ToolDefinition(
+                name = it.name,
+                description = it.description,
+                parametersSchema = it.parametersSchema
+            )
+        }
         val effectiveMaxSteps = (maxStepsProvider?.invoke() ?: config.maxSteps).coerceAtLeast(1)
+        val effectiveReasoningEffort = reasoningEffortProvider?.invoke()
+            ?.trim()
+            ?.lowercase()
+            ?.takeIf { it.isNotEmpty() && it != "default" }
+        val overrideContextLimit = contextLimitProvider?.invoke() ?: 0
+        val effectiveContextTokens = if (overrideContextLimit > 0) {
+            overrideContextLimit.coerceAtLeast(2_000)
+        } else {
+            provider.profile.capabilities.maxContextTokens
+        }
 
         var lastCallSignature: String? = null
         var repeatSignatureCount = 0
         var apiCallCount = 0
+        var lastPromptTokens = 0
         var totalPromptTokens = 0
         var totalCompletionTokens = 0
         var hasCacheUsage = false
@@ -98,7 +166,7 @@ class AgentRuntime(
             }
             val trimmed = contextTrimmer.trim(
                 messages = workingMessages,
-                maxContextTokens = provider.profile.capabilities.maxContextTokens,
+                maxContextTokens = effectiveContextTokens,
                 immutablePrefixCount = workingMessages.size
             )
             val stepText = StringBuilder()
@@ -106,7 +174,7 @@ class AgentRuntime(
             val pendingCalls = mutableListOf<ToolCallRequest>()
             var streamError: LlmStreamEvent.Error? = null
 
-            provider.streamChat(trimmed, toolDefs).collect { event ->
+            provider.streamChat(trimmed, toolDefs, effectiveReasoningEffort).collect { event ->
                 when (event) {
                     is LlmStreamEvent.ReasoningDelta -> {
                         stepReasoning.append(event.text)
@@ -123,6 +191,9 @@ class AgentRuntime(
                     is LlmStreamEvent.Usage -> {
                         if (event.promptTokens > 0 || event.completionTokens > 0) {
                             apiCallCount++
+                            if (event.promptTokens > 0) {
+                                lastPromptTokens = event.promptTokens
+                            }
                             totalPromptTokens += event.promptTokens
                             totalCompletionTokens += event.completionTokens
                             if (event.cacheHitTokens >= 0) {
@@ -159,6 +230,9 @@ class AgentRuntime(
                     aggregatedUiMeta["usagePromptTokens"] = totalPromptTokens.toString()
                     aggregatedUiMeta["usageCompletionTokens"] = totalCompletionTokens.toString()
                     aggregatedUiMeta["usageCalls"] = apiCallCount.toString()
+                    if (lastPromptTokens > 0) {
+                        aggregatedUiMeta["usageLastPromptTokens"] = lastPromptTokens.toString()
+                    }
                     if (hasCacheUsage) {
                         aggregatedUiMeta["usageCacheHitTokens"] = totalCacheHitTokens.toString()
                         aggregatedUiMeta["usageCacheMissTokens"] = totalCacheMissTokens.toString()
@@ -190,94 +264,214 @@ class AgentRuntime(
             )
             workingMessages += assistantWithTools
 
-            for (call in pendingCalls) {
-                val parsedArgs = parseArguments(call.argumentsJson)
-                val signature = "${call.name}::${canonicalizeJson(parsedArgs)}"
-                if (signature == lastCallSignature) {
-                    repeatSignatureCount++
-                } else {
-                    lastCallSignature = signature
-                    repeatSignatureCount = 1
-                }
-                if (repeatSignatureCount >= config.repeatCallThreshold) {
-                    emit(
-                        AgentEvent.RunError(
-                            code = "LOOP_BREAKER",
-                            message = "检测到连续 $repeatSignatureCount 次相同工具调用（${call.name}），已自动熔断防止死循环。"
-                        )
-                    )
-                    return@flow
-                }
+            val parsedCalls = pendingCalls.map { call ->
+                val args = parseArguments(call.argumentsJson)
+                Triple(call, args, mergedToolMap[call.name])
+            }
+            val canRunParallel = parsedCalls.size > 1 && parsedCalls.all { (_, args, tool) ->
+                tool != null &&
+                    runCatching { tool.evaluateRiskLevel(args) }.getOrNull() == RiskLevel.READ_ONLY &&
+                    (mode != ExecutionMode.CHAT_READ_ONLY || PrivacyShield.isToolActionAllowedInChatReadOnly(tool, args))
+            }
 
-                emit(AgentEvent.ToolStarted(call.id, call.name, call.argumentsJson))
-                val startedAt = System.currentTimeMillis()
-                val tool = toolRegistry.get(call.name)
-
-                val stepResult = if (tool == null) {
-                    Pair(false, "未知工具：${call.name}") to emptyMap<String, String>()
-                } else {
-                    val privacyError = privacyCheck(tool.extractPaths(parsedArgs))
-                    if (privacyError != null) {
-                        Pair(false, privacyError) to emptyMap()
+            if (canRunParallel) {
+                for ((call, args, _) in parsedCalls) {
+                    val signature = "${call.name}::${canonicalizeJson(args)}"
+                    if (signature == lastCallSignature) {
+                        repeatSignatureCount++
                     } else {
-                        val decision = safetyGuard.checkAndAwaitApproval(
-                            tool = tool,
-                            args = parsedArgs,
-                            autoApproveSafeWrite = autoApproveSafeWriteProvider()
+                        lastCallSignature = signature
+                        repeatSignatureCount = 1
+                    }
+                    if (repeatSignatureCount >= config.repeatCallThreshold) {
+                        emit(
+                            AgentEvent.RunError(
+                                code = "LOOP_BREAKER",
+                                message = "检测到连续 $repeatSignatureCount 次相同工具调用（${call.name}），已自动熔断防止死循环。"
+                            )
                         )
-                        when (decision) {
-                            is ApprovalDecision.Rejected -> {
-                                Pair(
-                                    false,
-                                    "用户拒绝了本次操作（${decision.reason}）。请询问用户意愿或调整方案。"
-                                ) to emptyMap()
-                            }
-                            is ApprovalDecision.Approved -> {
+                        return@flow
+                    }
+                }
+                for ((call, _, _) in parsedCalls) {
+                    emit(AgentEvent.ToolStarted(call.id, call.name, call.argumentsJson))
+                }
+                val grantSnapshot = turnGrant
+                val batchResults = coroutineScope {
+                    parsedCalls.map { (call, args, tool) ->
+                        async {
+                            val startedAt = System.currentTimeMillis()
+                            val safeTool = tool!!
+                            val paths = safeTool.extractPaths(args)
+                            val shieldError = if (mode != null || privDirs.isNotEmpty()) {
+                                PrivacyShield.checkPathPrivacy(paths, privDirs, grantSnapshot)
+                            } else null
+                            val privacyError = shieldError ?: if (!grantSnapshot.isScopeUnblocked(PrivacyScope.PRIVACY_DIRECTORY)) {
+                                privacyCheck(paths)
+                            } else null
+                            val stepResult = if (privacyError != null) {
+                                Pair(false, privacyError) to emptyMap<String, String>()
+                            } else {
                                 try {
                                     val result = withTimeout(config.toolTimeoutMs) {
-                                        tool.execute(parsedArgs, decision.selectedIds)
+                                        withContext(PrivacyGrantContextElement(grantSnapshot)) {
+                                            safeTool.execute(args, null)
+                                        }
                                     }
                                     val truncated = truncateOutput(result.content, config.maxToolOutputChars)
                                     Pair(result.success, truncated) to result.uiMetadata
                                 } catch (e: TimeoutCancellationException) {
-                                    Pair(false, "工具 ${tool.name} 执行超时（>${config.toolTimeoutMs / 1000}s）") to emptyMap()
+                                    Pair(false, "工具 ${safeTool.name} 执行超时（>${config.toolTimeoutMs / 1000}s）") to emptyMap()
                                 } catch (e: Exception) {
-                                    Pair(false, "工具 ${tool.name} 执行异常：${e.message ?: e::class.simpleName}") to emptyMap()
+                                    Pair(false, "工具 ${safeTool.name} 执行异常：${e.message ?: e::class.simpleName}") to emptyMap()
+                                }
+                            }
+                            Triple(call, System.currentTimeMillis() - startedAt, stepResult)
+                        }
+                    }.awaitAll()
+                }
+                for ((call, durationMs, stepResult) in batchResults) {
+                    val (ok, output) = stepResult.first
+                    val uiMeta = stepResult.second
+                    aggregatedUiMeta.putAll(uiMeta)
+                    if (PrivacyShield.isUntrustedSourceTool(call.name) && ok) {
+                        turnGrant = turnGrant.copy(taintedByUntrustedSource = true)
+                        onTurnGrantChanged?.invoke(turnGrant)
+                    }
+                    val summary = if (ok) {
+                        "已完成 ${call.name} (${durationMs}ms)"
+                    } else {
+                        "未完成 ${call.name}: ${output.take(80)}"
+                    }
+                    val record = ToolStepRecord(
+                        callId = call.id,
+                        toolName = call.name,
+                        argumentsJson = call.argumentsJson,
+                        summary = summary,
+                        outputPreview = output.take(400),
+                        success = ok,
+                        durationMs = durationMs
+                    )
+                    toolSteps += record
+                    emit(AgentEvent.ToolFinished(record, uiMeta))
+                    workingMessages += AgentMessage(
+                        role = "tool",
+                        content = output,
+                        toolCallId = call.id,
+                        toolName = call.name
+                    )
+                }
+            } else {
+                for ((call, parsedArgs, tool) in parsedCalls) {
+                    val signature = "${call.name}::${canonicalizeJson(parsedArgs)}"
+                    if (signature == lastCallSignature) {
+                        repeatSignatureCount++
+                    } else {
+                        lastCallSignature = signature
+                        repeatSignatureCount = 1
+                    }
+                    if (repeatSignatureCount >= config.repeatCallThreshold) {
+                        emit(
+                            AgentEvent.RunError(
+                                code = "LOOP_BREAKER",
+                                message = "检测到连续 $repeatSignatureCount 次相同工具调用（${call.name}），已自动熔断防止死循环。"
+                            )
+                        )
+                        return@flow
+                    }
+
+                    emit(AgentEvent.ToolStarted(call.id, call.name, call.argumentsJson))
+                    val startedAt = System.currentTimeMillis()
+
+                    val stepResult = if (tool == null) {
+                        Pair(false, "未知工具：${call.name}") to emptyMap<String, String>()
+                    } else {
+                        val paths = tool.extractPaths(parsedArgs)
+                        val shieldError = if (mode != null || privDirs.isNotEmpty()) {
+                            PrivacyShield.checkPathPrivacy(paths, privDirs, turnGrant)
+                        } else null
+                        val privacyError = shieldError ?: if (!turnGrant.isScopeUnblocked(PrivacyScope.PRIVACY_DIRECTORY)) {
+                            privacyCheck(paths)
+                        } else null
+                        if (privacyError != null) {
+                            Pair(false, privacyError) to emptyMap()
+                        } else {
+                            val decision = if (mode != null) {
+                                safetyGuard.checkAndAwaitApproval(
+                                    tool = tool,
+                                    args = parsedArgs,
+                                    autoApproveSafeWrite = autoApproveSafeWriteProvider(),
+                                    mode = mode,
+                                    grant = turnGrant,
+                                    isSandboxAction = sandboxChecker?.invoke(tool, parsedArgs) == true
+                                )
+                            } else {
+                                safetyGuard.checkAndAwaitApproval(
+                                    tool = tool,
+                                    args = parsedArgs,
+                                    autoApproveSafeWrite = autoApproveSafeWriteProvider()
+                                )
+                            }
+                            when (decision) {
+                                is ApprovalDecision.Rejected -> {
+                                    Pair(
+                                        false,
+                                        "用户拒绝了本次操作（${decision.reason}）。请询问用户意愿或调整方案。"
+                                    ) to emptyMap()
+                                }
+                                is ApprovalDecision.Approved -> {
+                                    try {
+                                        val result = withTimeout(config.toolTimeoutMs) {
+                                            withContext(PrivacyGrantContextElement(turnGrant)) {
+                                                tool.execute(parsedArgs, decision.selectedIds)
+                                            }
+                                        }
+                                        val truncated = truncateOutput(result.content, config.maxToolOutputChars)
+                                        Pair(result.success, truncated) to result.uiMetadata
+                                    } catch (e: TimeoutCancellationException) {
+                                        Pair(false, "工具 ${tool.name} 执行超时（>${config.toolTimeoutMs / 1000}s）") to emptyMap()
+                                    } catch (e: Exception) {
+                                        Pair(false, "工具 ${tool.name} 执行异常：${e.message ?: e::class.simpleName}") to emptyMap()
+                                    }
                                 }
                             }
                         }
                     }
+
+                    val durationMs = System.currentTimeMillis() - startedAt
+                    val (ok, output) = stepResult.first
+                    val uiMeta = stepResult.second
+                    aggregatedUiMeta.putAll(uiMeta)
+                    if (PrivacyShield.isUntrustedSourceTool(call.name) && ok) {
+                        turnGrant = turnGrant.copy(taintedByUntrustedSource = true)
+                        onTurnGrantChanged?.invoke(turnGrant)
+                    }
+
+                    val summary = if (ok) {
+                        "已完成 ${call.name} (${durationMs}ms)"
+                    } else {
+                        "未完成 ${call.name}: ${output.take(80)}"
+                    }
+                    val record = ToolStepRecord(
+                        callId = call.id,
+                        toolName = call.name,
+                        argumentsJson = call.argumentsJson,
+                        summary = summary,
+                        outputPreview = output.take(400),
+                        success = ok,
+                        durationMs = durationMs
+                    )
+                    toolSteps += record
+                    emit(AgentEvent.ToolFinished(record, uiMeta))
+
+                    val toolMsg = AgentMessage(
+                        role = "tool",
+                        content = output,
+                        toolCallId = call.id,
+                        toolName = call.name
+                    )
+                    workingMessages += toolMsg
                 }
-
-                val durationMs = System.currentTimeMillis() - startedAt
-                val (ok, output) = stepResult.first
-                val uiMeta = stepResult.second
-                aggregatedUiMeta.putAll(uiMeta)
-
-                val summary = if (ok) {
-                    "已完成 ${call.name} (${durationMs}ms)"
-                } else {
-                    "未完成 ${call.name}: ${output.take(80)}"
-                }
-                val record = ToolStepRecord(
-                    callId = call.id,
-                    toolName = call.name,
-                    argumentsJson = call.argumentsJson,
-                    summary = summary,
-                    outputPreview = output.take(400),
-                    success = ok,
-                    durationMs = durationMs
-                )
-                toolSteps += record
-                emit(AgentEvent.ToolFinished(record, uiMeta))
-
-                val toolMsg = AgentMessage(
-                    role = "tool",
-                    content = output,
-                    toolCallId = call.id,
-                    toolName = call.name
-                )
-                workingMessages += toolMsg
             }
         }
 
@@ -287,6 +481,9 @@ class AgentRuntime(
                 message = "已达到单轮最大推理步数上限（$effectiveMaxSteps 步），任务已停止。如需更多步数，可在「设置 → 单轮最大思考步数」中调整。"
             )
         )
+        } finally {
+            onTurnGrantChanged?.invoke(TurnPrivacyGrant())
+        }
     }
 
     private fun parseArguments(raw: String): JsonObject {

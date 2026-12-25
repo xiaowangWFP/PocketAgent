@@ -19,6 +19,10 @@ class ContextTrimmer {
         message.toolCalls?.forEach { tc ->
             total += 8 + estimateTokens(tc.name) + estimateTokens(tc.argumentsJson)
         }
+        val imageCount = message.imageBase64List?.size ?: 0
+        if (imageCount > 0) {
+            total += imageCount * 250
+        }
         return total
     }
 

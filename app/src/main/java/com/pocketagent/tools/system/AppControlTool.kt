@@ -21,6 +21,7 @@ import com.pocketagent.core.llm.ModelProfile
 import com.pocketagent.core.llm.ModelRouter
 import com.pocketagent.core.llm.ProviderType
 import com.pocketagent.core.llm.RemoteModelRepo
+import com.pocketagent.core.plugin.PluginManager
 import com.pocketagent.core.undo.UndoManager
 import com.pocketagent.data.db.FileIndexDao
 import com.pocketagent.data.db.FileOperationLogDao
@@ -83,7 +84,8 @@ class AndroidAppControlDelegate(
     private val fileIndexDao: FileIndexDao,
     private val fileOperationLogDao: FileOperationLogDao,
     private val pathValidator: PathSecurityValidator,
-    private val appLauncherHelper: AppLauncherHelper
+    private val appLauncherHelper: AppLauncherHelper,
+    private val pluginManager: PluginManager? = null
 ) : AppControlDelegate {
 
     private val appAliases = mapOf(
@@ -196,7 +198,25 @@ class AndroidAppControlDelegate(
                 put("backgroundOcrIndexEnabled", settings.backgroundOcrIndexEnabled)
                 put("autoApproveSafeWrite", settings.autoApproveSafeWrite)
                 put("maxAgentSteps", settings.maxAgentSteps)
+                put("reasoningEffort", settings.reasoningEffort)
+                put("contextLimitTokens", settings.contextLimitTokens)
+                put("executionMode", settings.executionMode)
             })
+            pluginManager?.state?.value?.let { pState ->
+                put("plugins", buildJsonObject {
+                    put("enabledSkills", buildJsonArray {
+                        pState.skills.filter { it.enabled }.forEach { add(JsonPrimitive(it.name)) }
+                    })
+                    put("enabledMcpServers", buildJsonArray {
+                        pState.mcpServers.filter { it.enabled }.forEach {
+                            add(JsonPrimitive("${it.name}(${it.cachedTools.size}工具)"))
+                        }
+                    })
+                    put("enabledHttpServices", buildJsonArray {
+                        pState.httpServices.filter { it.enabled }.forEach { add(JsonPrimitive(it.name)) }
+                    })
+                })
+            }
             put("ocrIndexCount", indexCount)
             put("recentUndoBatches", buildJsonArray {
                 unRevertedBatches.forEach { (batchId, items) ->

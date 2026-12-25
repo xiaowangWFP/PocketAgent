@@ -2,7 +2,10 @@ package com.pocketagent.tools.phoneuse
 
 import android.accessibilityservice.AccessibilityService
 import com.pocketagent.core.agent.DiffPreview
+import com.pocketagent.core.agent.PrivacyScope
+import com.pocketagent.core.agent.PrivacyShield
 import com.pocketagent.core.agent.RiskLevel
+import com.pocketagent.core.agent.currentPrivacyGrant
 import com.pocketagent.service.FloatingOverlayManager
 import com.pocketagent.tools.AgentTool
 import com.pocketagent.tools.ToolResult
@@ -120,10 +123,24 @@ class PhoneActionTool(
             ?: return ToolResult(false, "缺少参数 action")
         val returnScreen = args["returnScreen"]?.jsonPrimitive?.booleanOrNull ?: true
 
+        val grant = currentPrivacyGrant()
+        val allowPassword = grant.isScopeUnblocked(PrivacyScope.PASSWORD_AUTH)
+
         // Check hard block even for ALLOW path
-        val assessment = assess(args)
+        val assessment = assess(args, allowPassword)
         if (assessment.level == ActionRiskLevel.HARD_BLOCK) {
             return ToolResult(false, assessment.reason)
+        }
+
+        // Hard-block self-clicking PocketAgent's own UI; use app_control instead
+        if (action in setOf("click_node", "tap", "input_text")) {
+            val activePkg = AgentAccessibilityService.currentInstance?.getCurrentPackage().orEmpty()
+            if (activePkg == "com.pocketagent") {
+                return ToolResult(
+                    false,
+                    "禁止通过 phone_action 模拟点击 PocketAgent 自身界面，请直接调用 app_control 工具操作本应用。"
+                )
+            }
         }
 
         if (action == "launch_app") {
@@ -133,7 +150,7 @@ class PhoneActionTool(
             val res = appLauncherHelper.launchApp(query)
             if (res.isSuccess) delay(800L)
             return res.fold(
-                onSuccess = { msg -> ToolResult(true, appendPostActionScreen(msg, returnScreen)) },
+                onSuccess = { msg -> ToolResult(true, appendPostActionScreen(msg, returnScreen, allowPassword)) },
                 onFailure = { ToolResult(false, it.message ?: "启动失败") }
             )
         }
@@ -142,7 +159,7 @@ class PhoneActionTool(
             val ms = (args["durationMs"]?.jsonPrimitive?.longOrNull ?: 1_000L).coerceIn(100L, 5_000L)
             overlayManager.updateStatus("等待 ${ms}ms…")
             delay(ms)
-            return ToolResult(true, appendPostActionScreen("已等待 ${ms}ms", returnScreen))
+            return ToolResult(true, appendPostActionScreen("已等待 ${ms}ms", returnScreen, allowPassword))
         }
 
         val service = AgentAccessibilityService.currentInstance
@@ -174,7 +191,7 @@ class PhoneActionTool(
                     ?: return ToolResult(false, "缺少参数 text")
                 val submit = args["submit"]?.jsonPrimitive?.booleanOrNull ?: false
                 overlayManager.updateStatus("输入文本…")
-                service.inputText(nodeId, text, submit)
+                service.inputText(nodeId, text, submit, allowPassword = allowPassword)
             }
             "swipe" -> {
                 val direction = args["direction"]?.jsonPrimitive?.contentOrNull?.lowercase() ?: "up"
@@ -211,19 +228,31 @@ class PhoneActionTool(
             delay(500L)
         }
         return res.fold(
-            onSuccess = { msg -> ToolResult(true, appendPostActionScreen(msg, returnScreen)) },
+            onSuccess = { msg -> ToolResult(true, appendPostActionScreen(msg, returnScreen, allowPassword)) },
             onFailure = { ToolResult(false, it.message ?: "动作执行失败") }
         )
     }
 
-    private fun appendPostActionScreen(baseMessage: String, returnScreen: Boolean): String {
+    private suspend fun appendPostActionScreen(
+        baseMessage: String,
+        returnScreen: Boolean,
+        allowPassword: Boolean
+    ): String {
         if (!returnScreen) return baseMessage
         val svc = AgentAccessibilityService.currentInstance ?: return baseMessage
         val snap = runCatching { svc.captureScreenSnapshot() }.getOrNull() ?: return baseMessage
-        return "$baseMessage\n\n[当前屏幕]\n${UiTreeCompressor.formatForLlm(snap, includeBounds = false)}"
+        val grant = currentPrivacyGrant()
+        if (PrivacyShield.isPasswordOrAuthPackage(snap.packageName) && !allowPassword) {
+            return "$baseMessage\n\n[隐私护盾] 已遮蔽密码管理器/验证器界面（${snap.packageName}）。"
+        }
+        val screenText = PrivacyShield.redactSensitiveText(
+            UiTreeCompressor.formatForLlm(snap, includeBounds = false, maskPasswordLabels = !allowPassword),
+            grant
+        ).text
+        return "$baseMessage\n\n[当前屏幕]\n$screenText"
     }
 
-    private fun assess(args: JsonObject): ActionRiskAssessment {
+    private fun assess(args: JsonObject, allowPassword: Boolean = false): ActionRiskAssessment {
         val action = args["action"]?.jsonPrimitive?.contentOrNull.orEmpty()
         val nodeId = args["nodeId"]?.jsonPrimitive?.intOrNull
         val text = args["text"]?.jsonPrimitive?.contentOrNull
@@ -235,7 +264,8 @@ class PhoneActionTool(
             targetNode = targetNode,
             currentPackage = pkg,
             inputText = text,
-            customBlockedPackages = blockedPackagesProvider()
+            customBlockedPackages = blockedPackagesProvider(),
+            allowPasswordInput = allowPassword
         )
     }
 }

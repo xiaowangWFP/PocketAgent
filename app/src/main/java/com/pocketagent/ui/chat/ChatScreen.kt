@@ -12,12 +12,17 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -30,6 +35,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -58,8 +64,10 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -91,13 +99,14 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.pocketagent.core.agent.ExecutionMode
+import com.pocketagent.core.llm.ModelCapabilityCatalog
 import com.pocketagent.core.llm.ModelProfile
 import com.pocketagent.core.llm.ProviderType
+import com.pocketagent.core.llm.ResolvedModelCapabilities
 import com.pocketagent.core.llm.ToolStepRecord
 import com.pocketagent.data.prefs.AppSettingsPrefs
 import com.pocketagent.tools.system.TaskPlanPayload
 import com.pocketagent.ui.browser.MiniBrowserOverlay
-import com.pocketagent.ui.common.DeviceAuthHelper
 import com.pocketagent.ui.common.MarkdownText
 import com.pocketagent.ui.common.ModelPickerDialog
 import com.pocketagent.ui.theme.AppIcons
@@ -125,6 +134,7 @@ fun ChatScreen(
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val profiles by viewModel.profiles.collectAsStateWithLifecycle()
     val activeProfile by viewModel.activeProfile.collectAsStateWithLifecycle()
+    val modelMetadataCache by viewModel.modelMetadataCache.collectAsStateWithLifecycle()
     val sessions by viewModel.sessions.collectAsStateWithLifecycle()
     val pendingApproval by viewModel.pendingApproval.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
@@ -137,7 +147,6 @@ fun ChatScreen(
     var pickerModels by remember { mutableStateOf<List<String>>(emptyList()) }
     var pickerLoading by remember { mutableStateOf(false) }
     var pickerError by remember { mutableStateOf<String?>(null) }
-    var showUnrestrictedConfirmDialog by remember { mutableStateOf(false) }
     val currentExecutionMode = ExecutionMode.fromKey(settings.executionMode)
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
@@ -234,10 +243,30 @@ fun ChatScreen(
     val currentSessionTitle = remember(sessions, state.currentSessionId) {
         sessions.firstOrNull { it.id == state.currentSessionId }?.title
     }
+    val profileCapabilities = remember(profiles, modelMetadataCache) {
+        profiles.associate { prof -> prof.id to viewModel.resolveCapabilities(prof) }
+    }
+    val activeCapabilities = remember(activeProfile, profileCapabilities, modelMetadataCache) {
+        activeProfile?.let { prof ->
+            profileCapabilities[prof.id] ?: viewModel.resolveCapabilities(prof)
+        }
+    }
+    val effectiveEffort = remember(settings.reasoningEffort, activeCapabilities, activeProfile) {
+        val supported = activeCapabilities?.supportedReasoningEfforts
+            ?: if (activeProfile?.type == ProviderType.LOCAL_ON_DEVICE) emptyList()
+            else ModelCapabilityCatalog.ALL_EFFORTS
+        ModelCapabilityCatalog.resolveEffectiveReasoningEffort(
+            requested = settings.reasoningEffort,
+            supportedEfforts = supported
+        )
+    }
+    val resolvedModelMaxContext = activeCapabilities?.maxContextTokens
+        ?: activeProfile?.capabilities?.maxContextTokens
+        ?: 32_000
     val effectiveContextLimit = if (settings.contextLimitTokens > 0) {
-        settings.contextLimitTokens.coerceAtLeast(AppSettingsPrefs.MIN_CONTEXT_LIMIT_TOKENS)
+        settings.contextLimitTokens.coerceIn(AppSettingsPrefs.MIN_CONTEXT_LIMIT_TOKENS, resolvedModelMaxContext)
     } else {
-        activeProfile?.capabilities?.maxContextTokens ?: 32_000
+        resolvedModelMaxContext
     }
     val latestUsageMsg = remember(state.messages) {
         state.messages.lastOrNull { msg ->
@@ -283,7 +312,76 @@ fun ChatScreen(
         }
     }
 
-    LaunchedEffect(state.messages.size, state.messages.lastOrNull()?.content?.length, pendingApproval?.approvalId) {
+    val userItemHeights = remember(state.currentSessionId) { mutableStateMapOf<String, Int>() }
+    var autoFollowBottom by remember(state.currentSessionId) { mutableStateOf(true) }
+    val isNearBottom by remember {
+        derivedStateOf {
+            val info = listState.layoutInfo
+            val lastVisible = info.visibleItemsInfo.lastOrNull() ?: return@derivedStateOf true
+            val total = info.totalItemsCount
+            if (total == 0) return@derivedStateOf true
+            lastVisible.index >= total - 1 &&
+                (lastVisible.offset + lastVisible.size) <= (info.viewportEndOffset + 160)
+        }
+    }
+
+    LaunchedEffect(listState, state.currentSessionId) {
+        listState.interactionSource.interactions.collect { interaction ->
+            when (interaction) {
+                is DragInteraction.Start -> autoFollowBottom = false
+                is DragInteraction.Stop, is DragInteraction.Cancel -> {
+                    if (isNearBottom) autoFollowBottom = true
+                }
+            }
+        }
+    }
+
+    val stickyPrompt by remember(state.messages, pendingApproval) {
+        derivedStateOf {
+            val msgs = state.messages
+            if (msgs.isEmpty()) return@derivedStateOf null
+            val info = listState.layoutInfo
+            val visible = info.visibleItemsInfo
+            if (visible.isEmpty()) return@derivedStateOf null
+            val firstVisible = visible.first()
+            val viewportHeight = (info.viewportEndOffset - info.viewportStartOffset).coerceAtLeast(1)
+            val maxMsgIdx = (firstVisible.index).coerceAtMost(msgs.lastIndex)
+            val activeUserIdx = (maxMsgIdx downTo 0).firstOrNull { msgs[it].role == "user" }
+                ?: return@derivedStateOf null
+            val userMsg = msgs[activeUserIdx]
+            if (userMsg.content.isBlank()) return@derivedStateOf null
+
+            val userHeight = userItemHeights[userMsg.id]
+                ?: visible.firstOrNull { it.index == activeUserIdx }?.size
+                ?: 120
+            val userScrolledPastTop = when {
+                firstVisible.index > activeUserIdx -> true
+                firstVisible.index == activeUserIdx -> (-firstVisible.offset) > (userHeight * 0.7f)
+                else -> false
+            }
+            if (!userScrolledPastTop) return@derivedStateOf null
+
+            val nextUserIdx = ((activeUserIdx + 1)..msgs.lastIndex).firstOrNull { msgs[it].role == "user" }
+                ?: msgs.size
+            val nextUserNearTop = visible.firstOrNull { it.index == nextUserIdx }?.let { item ->
+                item.offset <= info.viewportStartOffset + (viewportHeight * 0.30f).toInt()
+            } ?: false
+            if (nextUserNearTop) return@derivedStateOf null
+
+            val turnVisibleNonUser = visible.filter { it.index in (activeUserIdx + 1) until nextUserIdx }
+            val turnHeight = userHeight + turnVisibleNonUser.sumOf { it.size }
+            val exceedsViewport = turnHeight > viewportHeight ||
+                (firstVisible.index in (activeUserIdx + 1) until nextUserIdx &&
+                    (turnVisibleNonUser.lastOrNull()?.let { it.offset + it.size > info.viewportEndOffset } == true ||
+                        nextUserIdx > activeUserIdx + 2))
+            if (!exceedsViewport) return@derivedStateOf null
+
+            StickyPromptState(index = activeUserIdx, text = userMsg.content)
+        }
+    }
+
+    LaunchedEffect(state.messages.size, state.messages.lastOrNull()?.content?.length, state.messages.lastOrNull()?.thinkingTrace?.size, pendingApproval?.approvalId) {
+        if (!autoFollowBottom) return@LaunchedEffect
         val totalItems = state.messages.size + if (pendingApproval != null) 1 else 0
         if (totalItems > 0) {
             runCatching { listState.animateScrollToItem(totalItems - 1) }
@@ -392,46 +490,86 @@ fun ChatScreen(
         if (!hasContent) {
             EmptyChatWelcome(modifier = Modifier.weight(1f))
         } else {
-            LazyColumn(
-                state = listState,
+            Box(
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxWidth(),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                    .fillMaxWidth()
             ) {
-                itemsIndexed(state.messages, key = { _, m -> m.id }) { idx, msg ->
-                    if (msg.role == "user") {
-                        UserBubble(text = msg.content, imagePaths = msg.imagePaths)
-                    } else if (msg.uiMeta["isCompactionSummary"] == "true") {
-                        CompactionSummaryCard(msg = msg)
-                    } else {
-                        val precedingUserText = remember(state.messages, idx) {
-                            (idx - 1 downTo 0)
-                                .firstOrNull { state.messages[it].role == "user" }
-                                ?.let { state.messages[it].content }
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    itemsIndexed(state.messages, key = { _, m -> m.id }) { idx, msg ->
+                        if (msg.role == "user") {
+                            UserBubble(
+                                text = msg.content,
+                                imagePaths = msg.imagePaths,
+                                modifier = Modifier.onSizeChanged { size ->
+                                    if (size.height > 0) {
+                                        userItemHeights[msg.id] = size.height
+                                    }
+                                }
+                            )
+                        } else if (msg.uiMeta["isCompactionSummary"] == "true") {
+                            CompactionSummaryCard(msg = msg)
+                        } else {
+                            val precedingUserText = remember(state.messages, idx) {
+                                (idx - 1 downTo 0)
+                                    .firstOrNull { state.messages[it].role == "user" }
+                                    ?.let { state.messages[it].content }
+                            }
+                            AssistantBlock(
+                                msg = msg,
+                                activeHint = if (msg.isStreaming) state.activeToolHint else null,
+                                isSpeaking = speakingMessageId == msg.id,
+                                onRevertBatch = { batchId -> viewModel.revertBatch(msg.id, batchId) },
+                                onOpenFile = { path -> viewModel.openExportedFile(context, path) },
+                                onShareFile = { path -> viewModel.shareExportedFile(context, path) },
+                                onOpenBrowserUrl = { url -> viewModel.openMiniBrowser(url) },
+                                onToggleSpeak = { viewModel.toggleSpeakMessage(msg.id, msg.content) },
+                                onRetry = if (!state.isRunning && !precedingUserText.isNullOrBlank()) {
+                                    {
+                                        autoFollowBottom = true
+                                        viewModel.sendMessage(precedingUserText)
+                                    }
+                                } else null
+                            )
                         }
-                        AssistantBlock(
-                            msg = msg,
-                            activeHint = if (msg.isStreaming) state.activeToolHint else null,
-                            isSpeaking = speakingMessageId == msg.id,
-                            onRevertBatch = { batchId -> viewModel.revertBatch(msg.id, batchId) },
-                            onOpenFile = { path -> viewModel.openExportedFile(context, path) },
-                            onShareFile = { path -> viewModel.shareExportedFile(context, path) },
-                            onOpenBrowserUrl = { url -> viewModel.openMiniBrowser(url) },
-                            onToggleSpeak = { viewModel.toggleSpeakMessage(msg.id, msg.content) },
-                            onRetry = if (!state.isRunning && !precedingUserText.isNullOrBlank()) {
-                                { viewModel.sendMessage(precedingUserText) }
-                            } else null
-                        )
+                    }
+
+                    pendingApproval?.let { approval ->
+                        item(key = approval.approvalId) {
+                            ApprovalCard(
+                                approval = approval,
+                                onDecision = { viewModel.submitApproval(approval.approvalId, it) }
+                            )
+                        }
                     }
                 }
 
-                pendingApproval?.let { approval ->
-                    item(key = approval.approvalId) {
-                        ApprovalCard(
-                            approval = approval,
-                            onDecision = { viewModel.submitApproval(approval.approvalId, it) }
+                // Sticky user prompt bar when a turn or expanded thinking process exceeds screen height
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = stickyPrompt != null,
+                    enter = fadeIn() + slideInVertically(initialOffsetY = { -it / 2 }),
+                    exit = fadeOut() + slideOutVertically(targetOffsetY = { -it / 2 }),
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    stickyPrompt?.let { current ->
+                        StickyUserPromptBar(
+                            text = current.text,
+                            onClick = {
+                                autoFollowBottom = false
+                                scope.launch {
+                                    runCatching {
+                                        listState.animateScrollToItem(current.index, scrollOffset = 0)
+                                    }
+                                }
+                            }
                         )
                     }
                 }
@@ -516,7 +654,7 @@ fun ChatScreen(
                 isRunning = state.isRunning || state.isCompacting,
                 isListeningVoice = isListeningVoice,
                 activeProfile = activeProfile,
-                reasoningEffort = settings.reasoningEffort,
+                reasoningEffort = effectiveEffort,
                 contextLimitTokens = settings.contextLimitTokens,
                 usedContextTokens = usedContextTokens,
                 contextUsageFraction = contextUsageFraction,
@@ -577,6 +715,7 @@ fun ChatScreen(
                 },
                 onSend = {
                     activePopover = ComposerPopover.NONE
+                    autoFollowBottom = true
                     viewModel.sendMessage()
                 },
                 onStop = { viewModel.stopRunning() }
@@ -590,7 +729,9 @@ fun ChatScreen(
             composerHeightDp = composerHeightDp,
             profiles = profiles,
             activeProfile = activeProfile,
-            currentEffort = settings.reasoningEffort,
+            activeCapabilities = activeCapabilities,
+            profileCapabilities = profileCapabilities,
+            currentEffort = effectiveEffort ?: settings.reasoningEffort,
             currentContextLimit = settings.contextLimitTokens,
             usedContextTokens = usedContextTokens,
             effectiveContextLimit = effectiveContextLimit,
@@ -627,20 +768,8 @@ fun ChatScreen(
                 viewModel.setAutoCompactThresholdPct(pct)
             },
             onSelectExecutionMode = { mode ->
-                if (mode == ExecutionMode.UNRESTRICTED && currentExecutionMode != ExecutionMode.UNRESTRICTED) {
-                    activePopover = ComposerPopover.NONE
-                    DeviceAuthHelper.authenticateForUnrestricted(context) { result ->
-                        when (result) {
-                            DeviceAuthHelper.AuthResult.Verified -> viewModel.setExecutionMode(ExecutionMode.UNRESTRICTED)
-                            DeviceAuthHelper.AuthResult.FallbackDialogRequired -> showUnrestrictedConfirmDialog = true
-                            DeviceAuthHelper.AuthResult.Cancelled,
-                            is DeviceAuthHelper.AuthResult.Error -> Unit
-                        }
-                    }
-                } else {
-                    viewModel.setExecutionMode(mode)
-                    activePopover = ComposerPopover.NONE
-                }
+                viewModel.setExecutionMode(mode)
+                activePopover = ComposerPopover.NONE
             },
             onCompactNow = {
                 activePopover = ComposerPopover.NONE
@@ -675,43 +804,19 @@ fun ChatScreen(
         )
     }
 
-    if (showUnrestrictedConfirmDialog) {
-        AlertDialog(
-            onDismissRequest = { showUnrestrictedConfirmDialog = false },
-            containerColor = colors.surface,
-            title = { Text("开启无限制执行？", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = colors.text) },
-            text = {
-                Text(
-                    "全机工具将免弹窗执行，隐私项默认屏蔽、按提示词解锁。",
-                    fontSize = 13.sp,
-                    color = colors.text2
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        viewModel.setExecutionMode(ExecutionMode.UNRESTRICTED)
-                        showUnrestrictedConfirmDialog = false
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = colors.danger, contentColor = Color.White),
-                    shape = RoundedCornerShape(10.dp)
-                ) { Text("确认开启") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showUnrestrictedConfirmDialog = false }) {
-                    Text("取消", color = colors.text2)
-                }
-            }
-        )
-    }
-
     pickerProfile?.let { targetProfile ->
+        val pickerCapabilities = remember(pickerModels, targetProfile, modelMetadataCache) {
+            pickerModels.associateWith { id ->
+                viewModel.resolveCapabilitiesForModel(targetProfile, id)
+            }
+        }
         ModelPickerDialog(
             title = "选择模型 · ${targetProfile.name}",
             currentModelId = targetProfile.modelId,
             models = pickerModels,
             isLoading = pickerLoading,
             errorMessage = pickerError,
+            modelCapabilities = pickerCapabilities,
             onRefresh = {
                 pickerLoading = true
                 pickerError = null
@@ -774,7 +879,7 @@ private fun ComposerCard(
     isRunning: Boolean,
     isListeningVoice: Boolean,
     activeProfile: ModelProfile?,
-    reasoningEffort: String,
+    reasoningEffort: String?,
     contextLimitTokens: Int,
     usedContextTokens: Int,
     contextUsageFraction: Float,
@@ -802,6 +907,8 @@ private fun ComposerCard(
         label = "composer_model_chevron"
     )
 
+    val topBarBg = if (colors.isDark) Color(0xFF262624) else colors.surface2
+
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -817,84 +924,217 @@ private fun ComposerCard(
             color = colors.surface,
             border = BorderStroke(1.dp, if (isFocused) colors.accent else colors.border)
         ) {
-            Column(
-                modifier = Modifier.padding(start = 14.dp, end = 11.dp, top = 11.dp, bottom = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                if (pendingImages.isNotEmpty()) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                // Top control bar (slightly darker same-tone strip for model switcher & context ring)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(topBarBg)
+                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    // Unified [ Model · 推理等级 ⌄ ] pill
+                    val isLocal = activeProfile?.type == ProviderType.LOCAL_ON_DEVICE
+                    val isLan = activeProfile != null && !isLocal && (
+                        activeProfile.baseUrl?.contains("127.0.0.1") == true ||
+                            activeProfile.baseUrl?.contains("192.168.") == true ||
+                            activeProfile.baseUrl?.contains("localhost") == true
+                        )
+                    val isDeepSeek = activeProfile?.let {
+                        it.name.contains("deepseek", ignoreCase = true) ||
+                            it.modelId.contains("deepseek", ignoreCase = true)
+                    } == true
+                    val dotColor = when {
+                        isLocal -> colors.localFg
+                        isLan -> colors.olFg
+                        isDeepSeek -> colors.dsFg
+                        activeProfile != null -> colors.oaiFg
+                        else -> colors.text3
+                    }
+                    val pillModelLabel = when {
+                        activeProfile == null -> "未配置"
+                        isLocal -> activeProfile.name
+                        else -> activeProfile.modelId.ifBlank { activeProfile.name }
+                    }
+                    val effortLabel = reasoningEffort?.let { reasoningShortLabel(it) }
+                    val effortTint = reasoningEffort?.let { reasoningTintColor(it, colors.isDark) }
+                    val pillBg = when {
+                        modelPopoverOpen && colors.isDark -> Color(0xFF34333C)
+                        else -> colors.surface
+                    }
+                    val pillBorder = when {
+                        modelPopoverOpen && colors.isDark -> Color(0xFF5D577A)
+                        modelPopoverOpen -> colors.accent.copy(alpha = 0.55f)
+                        else -> colors.border
+                    }
                     Row(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            .weight(1f, fill = false)
+                            .height(30.dp)
+                            .clip(CircleShape)
+                            .background(pillBg)
+                            .border(1.dp, pillBorder, CircleShape)
+                            .clickable(onClick = onModelPillClick)
+                            .padding(horizontal = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
-                        pendingImages.forEach { path ->
-                            Box(modifier = Modifier.size(56.dp)) {
-                                AsyncThumbnailImage(
-                                    path = path,
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .border(1.dp, colors.border, RoundedCornerShape(10.dp))
-                                )
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .padding(2.dp)
-                                        .size(18.dp)
-                                        .clip(CircleShape)
-                                        .background(Color.Black.copy(alpha = 0.65f))
-                                        .clickable { onRemovePendingImage(path) },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Close,
-                                        contentDescription = "移除图片",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(12.dp)
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(dotColor)
+                        )
+                        Text(
+                            text = pillModelLabel,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = colors.text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (effortLabel != null && effortTint != null) {
+                            Text(
+                                text = effortLabel,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = effortTint,
+                                maxLines = 1
+                            )
+                        }
+                        Icon(
+                            imageVector = AppIcons.ChevronDown,
+                            contentDescription = "切换模型与推理等级",
+                            tint = colors.text3,
+                            modifier = Modifier
+                                .size(12.dp)
+                                .rotate(chevronRotation)
+                        )
+                    }
+
+                    // Compact [ ◔ XX% ] context ring pill
+                    val isContextCustom = contextLimitTokens > 0
+                    val ringPillLabel = when {
+                        usedContextTokens > 0 -> "${contextUsagePct}%"
+                        isContextCustom -> formatWindowLimit(contextLimitTokens)
+                        else -> "窗口"
+                    }
+                    val ringBg = when {
+                        contextPopoverOpen && colors.isDark -> Color(0xFF2B2B33)
+                        contextPopoverOpen -> colors.surface2
+                        isContextCustom -> colors.accentSoft.copy(alpha = if (colors.isDark) 0.55f else 0.7f)
+                        else -> colors.surface.copy(alpha = if (colors.isDark) 0.72f else 0.85f)
+                    }
+                    val ringBorder = when {
+                        contextPopoverOpen -> colors.accent.copy(alpha = 0.55f)
+                        isContextCustom -> colors.accent.copy(alpha = 0.45f)
+                        else -> colors.border
+                    }
+                    Row(
+                        modifier = Modifier
+                            .height(30.dp)
+                            .clip(CircleShape)
+                            .background(ringBg)
+                            .border(1.dp, ringBorder, CircleShape)
+                            .clickable(onClick = onContextPillClick)
+                            .padding(horizontal = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        ContextUsageRing(
+                            fraction = contextUsageFraction,
+                            size = 14.dp,
+                            highlightAccent = isContextCustom
+                        )
+                        Text(
+                            text = ringPillLabel,
+                            fontSize = 11.sp,
+                            fontWeight = if (isContextCustom || usedContextTokens > 0) FontWeight.SemiBold else FontWeight.Medium,
+                            color = if (isContextCustom && usedContextTokens <= 0) colors.accentStrong else colors.text2,
+                            maxLines = 1
+                        )
+                    }
+                }
+
+                HorizontalDivider(thickness = 1.dp, color = colors.borderSoft)
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 14.dp, end = 11.dp, top = 11.dp, bottom = 9.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (pendingImages.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            pendingImages.forEach { path ->
+                                Box(modifier = Modifier.size(56.dp)) {
+                                    AsyncThumbnailImage(
+                                        path = path,
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .border(1.dp, colors.border, RoundedCornerShape(10.dp))
                                     )
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .padding(2.dp)
+                                            .size(18.dp)
+                                            .clip(CircleShape)
+                                            .background(Color.Black.copy(alpha = 0.65f))
+                                            .clickable { onRemovePendingImage(path) },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = "移除图片",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(12.dp)
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 2.dp)
-                ) {
-                    if (text.isEmpty()) {
-                        Text(
-                            text = if (isRunning) "补充指令或随时打断…" else "给 PocketAgent 发消息…",
-                            fontSize = 15.sp,
-                            color = colors.text3
-                        )
-                    }
-                    BasicTextField(
-                        value = text,
-                        onValueChange = onTextChange,
-                        maxLines = 4,
-                        textStyle = TextStyle(
-                            fontSize = 15.sp,
-                            lineHeight = 22.sp,
-                            color = colors.text
-                        ),
-                        cursorBrush = SolidColor(colors.accent),
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .onFocusChanged { isFocused = it.isFocused }
-                    )
-                }
+                            .heightIn(min = 44.dp)
+                            .padding(horizontal = 2.dp)
+                    ) {
+                        if (text.isEmpty()) {
+                            Text(
+                                text = if (isRunning) "补充指令或随时打断…" else "给 PocketAgent 发消息…",
+                                fontSize = 15.sp,
+                                color = colors.text3
+                            )
+                        }
+                        BasicTextField(
+                            value = text,
+                            onValueChange = onTextChange,
+                            maxLines = 5,
+                            textStyle = TextStyle(
+                                fontSize = 15.sp,
+                                lineHeight = 22.sp,
+                                color = colors.text
+                            ),
+                            cursorBrush = SolidColor(colors.accent),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 44.dp)
+                                .onFocusChanged { isFocused = it.isFocused }
+                        )
+                    }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    // Left group takes remaining width so model pill truncates gracefully
-                    // without ever clipping the context ring or mic/send buttons.
                     Row(
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
@@ -912,129 +1152,6 @@ private fun ComposerCard(
                                 contentDescription = "添加附件",
                                 tint = colors.text2,
                                 modifier = Modifier.size(16.dp)
-                            )
-                        }
-
-                        // Unified [ Model · 推理等级 ⌄ ] pill
-                        val isLocal = activeProfile?.type == ProviderType.LOCAL_ON_DEVICE
-                        val isLan = activeProfile != null && !isLocal && (
-                            activeProfile.baseUrl?.contains("127.0.0.1") == true ||
-                                activeProfile.baseUrl?.contains("192.168.") == true ||
-                                activeProfile.baseUrl?.contains("localhost") == true
-                            )
-                        val isDeepSeek = activeProfile?.let {
-                            it.name.contains("deepseek", ignoreCase = true) ||
-                                it.modelId.contains("deepseek", ignoreCase = true)
-                        } == true
-                        val dotColor = when {
-                            isLocal -> colors.localFg
-                            isLan -> colors.olFg
-                            isDeepSeek -> colors.dsFg
-                            activeProfile != null -> colors.oaiFg
-                            else -> colors.text3
-                        }
-                        val pillModelLabel = when {
-                            activeProfile == null -> "未配置"
-                            isLocal -> activeProfile.name
-                            else -> activeProfile.modelId.ifBlank { activeProfile.name }
-                        }
-                        val effortLabel = reasoningShortLabel(reasoningEffort)
-                        val effortTint = reasoningTintColor(reasoningEffort, colors.isDark)
-                        val pillBg = when {
-                            modelPopoverOpen && colors.isDark -> Color(0xFF2B2B33)
-                            modelPopoverOpen -> colors.surface2
-                            colors.isDark -> Color(0xFF26262A)
-                            else -> colors.bg
-                        }
-                        val pillBorder = when {
-                            modelPopoverOpen && colors.isDark -> Color(0xFF5D577A)
-                            modelPopoverOpen -> colors.accent.copy(alpha = 0.55f)
-                            else -> colors.border
-                        }
-                        Row(
-                            modifier = Modifier
-                                .weight(1f, fill = false)
-                                .height(32.dp)
-                                .clip(CircleShape)
-                                .background(pillBg)
-                                .border(1.dp, pillBorder, CircleShape)
-                                .clickable(onClick = onModelPillClick)
-                                .padding(horizontal = 9.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(6.dp)
-                                    .clip(CircleShape)
-                                    .background(dotColor)
-                            )
-                            Text(
-                                text = pillModelLabel,
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = colors.text,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f, fill = false)
-                            )
-                            Text(
-                                text = effortLabel,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = effortTint,
-                                maxLines = 1
-                            )
-                            Icon(
-                                imageVector = AppIcons.ChevronDown,
-                                contentDescription = "切换模型与推理等级",
-                                tint = colors.text3,
-                                modifier = Modifier
-                                    .size(12.dp)
-                                    .rotate(chevronRotation)
-                            )
-                        }
-
-                        // Compact [ ◔ XX% ] context ring pill
-                        val isContextCustom = contextLimitTokens > 0
-                        val ringPillLabel = when {
-                            usedContextTokens > 0 -> "${contextUsagePct}%"
-                            isContextCustom -> formatWindowLimit(contextLimitTokens)
-                            else -> "窗口"
-                        }
-                        val ringBg = when {
-                            contextPopoverOpen && colors.isDark -> Color(0xFF2B2B33)
-                            contextPopoverOpen -> colors.surface2
-                            isContextCustom -> colors.accentSoft.copy(alpha = if (colors.isDark) 0.55f else 0.7f)
-                            else -> Color.Transparent
-                        }
-                        val ringBorder = when {
-                            contextPopoverOpen -> colors.accent.copy(alpha = 0.55f)
-                            isContextCustom -> colors.accent.copy(alpha = 0.45f)
-                            else -> colors.border
-                        }
-                        Row(
-                            modifier = Modifier
-                                .height(32.dp)
-                                .clip(CircleShape)
-                                .background(ringBg)
-                                .border(1.dp, ringBorder, CircleShape)
-                                .clickable(onClick = onContextPillClick)
-                                .padding(horizontal = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            ContextUsageRing(
-                                fraction = contextUsageFraction,
-                                size = 14.dp,
-                                highlightAccent = isContextCustom
-                            )
-                            Text(
-                                text = ringPillLabel,
-                                fontSize = 11.sp,
-                                fontWeight = if (isContextCustom || usedContextTokens > 0) FontWeight.SemiBold else FontWeight.Medium,
-                                color = if (isContextCustom && usedContextTokens <= 0) colors.accentStrong else colors.text2,
-                                maxLines = 1
                             )
                         }
 
@@ -1083,60 +1200,62 @@ private fun ComposerCard(
                                 maxLines = 1
                             )
                         }
-                    }
 
-                    // Mic
-                    Box(
-                        modifier = Modifier
-                            .size(32.dp)
-                            .clip(CircleShape)
-                            .background(if (isListeningVoice) colors.dangerSoft else Color.Transparent)
-                            .clickable(enabled = !isRunning, onClick = onMicClick),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = AppIcons.Mic,
-                            contentDescription = if (isListeningVoice) "停止录音" else "语音输入",
-                            tint = if (isListeningVoice) colors.danger else colors.text2,
-                            modifier = Modifier.size(17.dp)
-                        )
-                    }
+                        Spacer(modifier = Modifier.weight(1f))
 
-                    // Send / Stop
-                    val btnBg = when {
-                        isRunning -> colors.text
-                        canSend -> colors.accent
-                        else -> colors.sendDisabled
-                    }
-                    val btnFg = when {
-                        isRunning -> colors.bg
-                        canSend -> Color.White
-                        else -> colors.sendDisabledFg
-                    }
-                    Box(
-                        modifier = Modifier
-                            .size(32.dp)
-                            .clip(CircleShape)
-                            .background(btnBg)
-                            .clickable(enabled = isRunning || canSend) {
-                                if (isRunning) onStop() else onSend()
-                            },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        if (isRunning) {
-                            Box(
-                                modifier = Modifier
-                                    .size(10.dp)
-                                    .clip(RoundedCornerShape(2.5.dp))
-                                    .background(btnFg)
-                            )
-                        } else {
+                        // Mic
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .background(if (isListeningVoice) colors.dangerSoft else Color.Transparent)
+                                .clickable(enabled = !isRunning, onClick = onMicClick),
+                            contentAlignment = Alignment.Center
+                        ) {
                             Icon(
-                                imageVector = AppIcons.ArrowUp,
-                                contentDescription = "发送",
-                                tint = btnFg,
-                                modifier = Modifier.size(16.dp)
+                                imageVector = AppIcons.Mic,
+                                contentDescription = if (isListeningVoice) "停止录音" else "语音输入",
+                                tint = if (isListeningVoice) colors.danger else colors.text2,
+                                modifier = Modifier.size(17.dp)
                             )
+                        }
+
+                        // Send / Stop
+                        val btnBg = when {
+                            isRunning -> colors.text
+                            canSend -> colors.accent
+                            else -> colors.sendDisabled
+                        }
+                        val btnFg = when {
+                            isRunning -> colors.bg
+                            canSend -> Color.White
+                            else -> colors.sendDisabledFg
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .background(btnBg)
+                                .clickable(enabled = isRunning || canSend) {
+                                    if (isRunning) onStop() else onSend()
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (isRunning) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(10.dp)
+                                        .clip(RoundedCornerShape(2.5.dp))
+                                        .background(btnFg)
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = AppIcons.ArrowUp,
+                                    contentDescription = "发送",
+                                    tint = btnFg,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -1182,11 +1301,12 @@ private fun AsyncThumbnailImage(
 @Composable
 private fun UserBubble(
     text: String,
-    imagePaths: List<String> = emptyList()
+    imagePaths: List<String> = emptyList(),
+    modifier: Modifier = Modifier
 ) {
     val colors = PocketTheme.colors
     Column(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.End,
         verticalArrangement = Arrangement.spacedBy(5.dp)
     ) {
@@ -1220,6 +1340,66 @@ private fun UserBubble(
                 color = colors.text,
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp)
             )
+        }
+    }
+}
+
+private data class StickyPromptState(
+    val index: Int,
+    val text: String
+)
+
+@Composable
+private fun StickyUserPromptBar(
+    text: String,
+    onClick: () -> Unit
+) {
+    val colors = PocketTheme.colors
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(14.dp),
+        color = colors.surface.copy(alpha = 0.96f),
+        border = BorderStroke(1.dp, colors.border),
+        shadowElevation = 4.dp
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(3.dp)
+                    .height(22.dp)
+                    .clip(RoundedCornerShape(99.dp))
+                    .background(colors.accent)
+            )
+            Text(
+                text = text,
+                fontSize = 12.5.sp,
+                lineHeight = 17.sp,
+                fontWeight = FontWeight.Medium,
+                color = colors.text,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Box(
+                modifier = Modifier
+                    .size(24.dp)
+                    .clip(CircleShape)
+                    .background(colors.surface2),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = AppIcons.ArrowUp,
+                    contentDescription = "回到提问",
+                    tint = colors.accentStrong,
+                    modifier = Modifier.size(13.dp)
+                )
+            }
         }
     }
 }
@@ -1305,14 +1485,20 @@ private fun AssistantBlock(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        // Optional collapsible reasoning header
-        if (msg.reasoning.isNotBlank()) {
-            ReasoningHeader(reasoning = msg.reasoning)
+        // Unified collapsible thinking process (interleaving thoughts & tool calls in arrival order)
+        val displayTrace = remember(msg.thinkingTrace, msg.reasoning, msg.toolSteps) {
+            if (msg.thinkingTrace.isNotEmpty()) {
+                msg.thinkingTrace
+            } else {
+                buildFallbackThinkingTrace(msg.reasoning, msg.toolSteps)
+            }
         }
-
-        // Tool Timeline Card
-        if (msg.toolSteps.isNotEmpty()) {
-            ToolTimelineCard(steps = msg.toolSteps)
+        if (displayTrace.isNotEmpty()) {
+            ThinkingProcessBlock(
+                trace = displayTrace,
+                isStreaming = msg.isStreaming,
+                activeHint = if (msg.isStreaming) activeHint else null
+            )
         }
 
         // Explicit Task Plan / Checklist Card
@@ -1486,28 +1672,65 @@ private fun AssistantBlock(
 }
 
 @Composable
-private fun ReasoningHeader(reasoning: String) {
+private fun ThinkingProcessBlock(
+    trace: List<ThinkingTraceItem>,
+    isStreaming: Boolean,
+    activeHint: String?
+) {
     val colors = PocketTheme.colors
     var expanded by remember { mutableStateOf(false) }
+    var expandedToolCallId by remember { mutableStateOf<String?>(null) }
     val chevronRotation by animateFloatAsState(
         targetValue = if (expanded) 90f else 0f,
-        label = "reasoning_chevron"
+        label = "thinking_process_chevron"
     )
+    val toolCalls = remember(trace) {
+        trace.filterIsInstance<ThinkingTraceItem.ToolCall>()
+    }
+    val runningTool = remember(toolCalls) {
+        toolCalls.lastOrNull { it.isRunning }
+    }
+    val headerText = remember(trace, isStreaming, activeHint, toolCalls.size, runningTool?.toolName) {
+        when {
+            isStreaming && runningTool != null -> "思考过程 · 调用 ${runningTool.toolName}…"
+            isStreaming && !activeHint.isNullOrBlank() -> "思考过程 · $activeHint"
+            isStreaming -> "思考过程 · 思考中…"
+            toolCalls.isNotEmpty() -> "思考过程 · 调用了 ${toolCalls.size} 个工具"
+            else -> "思考过程"
+        }
+    }
 
-    Column {
+    Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
                 .clip(RoundedCornerShape(8.dp))
                 .clickable { expanded = !expanded }
-                .padding(horizontal = 4.dp, vertical = 2.dp),
+                .padding(horizontal = 4.dp, vertical = 3.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
         ) {
+            if (isStreaming) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(11.dp),
+                    strokeWidth = 1.6.dp,
+                    color = colors.accent
+                )
+            } else if (toolCalls.isNotEmpty()) {
+                Icon(
+                    imageVector = AppIcons.Wrench,
+                    contentDescription = null,
+                    tint = colors.accent,
+                    modifier = Modifier.size(12.dp)
+                )
+            }
             Text(
-                text = "思考过程",
+                text = headerText,
                 fontSize = 12.5.sp,
                 fontWeight = FontWeight.Medium,
-                color = colors.text2
+                color = colors.text2,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false)
             )
             Icon(
                 imageVector = AppIcons.ChevronRight,
@@ -1518,9 +1741,11 @@ private fun ReasoningHeader(reasoning: String) {
                     .rotate(chevronRotation)
             )
         }
+
         AnimatedVisibility(visible = expanded) {
             Row(
                 modifier = Modifier
+                    .fillMaxWidth()
                     .padding(start = 10.dp, top = 4.dp, bottom = 2.dp)
                     .height(IntrinsicSize.Min)
             ) {
@@ -1530,143 +1755,141 @@ private fun ReasoningHeader(reasoning: String) {
                         .fillMaxHeight()
                         .background(colors.border)
                 )
-                Text(
-                    text = reasoning,
-                    fontSize = 12.5.sp,
-                    lineHeight = 19.sp,
-                    fontStyle = FontStyle.Italic,
-                    color = colors.text2,
-                    modifier = Modifier.padding(start = 10.dp, top = 2.dp, bottom = 2.dp)
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun ToolTimelineCard(steps: List<ToolStepRecord>) {
-    val colors = PocketTheme.colors
-    var expanded by remember { mutableStateOf(false) }
-    var expandedStepId by remember { mutableStateOf<String?>(null) }
-    val chevronRotation by animateFloatAsState(
-        targetValue = if (expanded) 180f else 0f,
-        label = "tool_card_chevron"
-    )
-
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-        color = colors.surface,
-        border = BorderStroke(1.dp, colors.border)
-    ) {
-        Column {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { expanded = !expanded }
-                    .padding(horizontal = 11.dp, vertical = 7.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(7.dp)
-                ) {
-                    Icon(
-                        imageVector = AppIcons.Wrench,
-                        contentDescription = null,
-                        tint = colors.accent,
-                        modifier = Modifier.size(13.dp)
-                    )
-                    Text(
-                        text = "使用了 ${steps.size} 个工具",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = colors.text
-                    )
-                }
-                Icon(
-                    imageVector = AppIcons.ChevronDown,
-                    contentDescription = null,
-                    tint = colors.text3,
+                Column(
                     modifier = Modifier
-                        .size(14.dp)
-                        .rotate(chevronRotation)
-                )
-            }
-
-            AnimatedVisibility(visible = expanded) {
-                Column {
-                    HorizontalDivider(thickness = 1.dp, color = colors.borderSoft)
-                    Column(
-                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
-                        verticalArrangement = Arrangement.spacedBy(5.dp)
-                    ) {
-                        steps.forEach { step ->
-                            val rowOpen = expandedStepId == step.callId
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .clickable {
-                                        expandedStepId = if (rowOpen) null else step.callId
-                                    }
-                                    .padding(vertical = 2.dp)
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
+                        .weight(1f)
+                        .padding(start = 10.dp, top = 2.dp, bottom = 2.dp),
+                    verticalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    trace.forEach { item ->
+                        when (item) {
+                            is ThinkingTraceItem.Thought -> {
+                                if (item.text.isNotBlank()) {
                                     Text(
-                                        text = step.toolName,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 10.5.sp,
-                                        color = colors.text,
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(5.dp))
-                                            .background(colors.surface2)
-                                            .padding(horizontal = 5.dp, vertical = 1.5.dp)
+                                        text = item.text,
+                                        fontSize = 12.5.sp,
+                                        lineHeight = 19.sp,
+                                        fontStyle = FontStyle.Italic,
+                                        color = colors.text2
                                     )
-                                    Text(
-                                        text = step.summary,
-                                        fontSize = 11.5.sp,
-                                        color = colors.text2,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    if (step.success) {
-                                        Icon(
-                                            imageVector = AppIcons.Check,
-                                            contentDescription = "成功",
-                                            tint = colors.success,
-                                            modifier = Modifier.size(13.dp)
-                                        )
-                                    } else {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Close,
-                                            contentDescription = "失败",
-                                            tint = colors.danger,
-                                            modifier = Modifier.size(13.dp)
-                                        )
-                                    }
                                 }
-                                AnimatedVisibility(visible = rowOpen && step.outputPreview.isNotBlank()) {
-                                    Text(
-                                        text = step.outputPreview,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 10.5.sp,
-                                        lineHeight = 15.sp,
-                                        color = colors.text2,
-                                        maxLines = 6,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(top = 4.dp)
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .background(colors.codeBg)
-                                            .padding(6.dp)
-                                    )
+                            }
+                            is ThinkingTraceItem.ToolCall -> {
+                                val rowOpen = expandedToolCallId == item.callId
+                                Surface(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            expandedToolCallId = if (rowOpen) null else item.callId
+                                        },
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = colors.surface,
+                                    border = BorderStroke(1.dp, colors.borderSoft)
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Text(
+                                                text = item.toolName,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 10.5.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = colors.text,
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(5.dp))
+                                                    .background(colors.surface2)
+                                                    .padding(horizontal = 5.dp, vertical = 1.5.dp)
+                                            )
+                                            Text(
+                                                text = if (item.isRunning) "执行中…" else item.summary.ifBlank { item.toolName },
+                                                fontSize = 11.sp,
+                                                color = colors.text2,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            if (!item.isRunning && item.durationMs > 0L) {
+                                                Text(
+                                                    text = "${item.durationMs}ms",
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontSize = 9.5.sp,
+                                                    color = colors.text3
+                                                )
+                                            }
+                                            when {
+                                                item.isRunning -> CircularProgressIndicator(
+                                                    modifier = Modifier.size(12.dp),
+                                                    strokeWidth = 1.6.dp,
+                                                    color = colors.accent
+                                                )
+                                                item.success -> Icon(
+                                                    imageVector = AppIcons.Check,
+                                                    contentDescription = "成功",
+                                                    tint = colors.success,
+                                                    modifier = Modifier.size(13.dp)
+                                                )
+                                                else -> Icon(
+                                                    imageVector = Icons.Rounded.Close,
+                                                    contentDescription = "失败",
+                                                    tint = colors.danger,
+                                                    modifier = Modifier.size(13.dp)
+                                                )
+                                            }
+                                        }
+                                        AnimatedVisibility(visible = rowOpen) {
+                                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                if (item.argumentsJson.isNotBlank()) {
+                                                    Text(
+                                                        text = "参数",
+                                                        fontSize = 10.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = colors.text3
+                                                    )
+                                                    Text(
+                                                        text = item.argumentsJson,
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontSize = 10.sp,
+                                                        lineHeight = 14.5.sp,
+                                                        color = colors.text2,
+                                                        maxLines = 6,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .clip(RoundedCornerShape(6.dp))
+                                                            .background(colors.codeBg)
+                                                            .padding(6.dp)
+                                                    )
+                                                }
+                                                if (item.outputPreview.isNotBlank()) {
+                                                    Text(
+                                                        text = "结果",
+                                                        fontSize = 10.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = colors.text3
+                                                    )
+                                                    Text(
+                                                        text = item.outputPreview,
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontSize = 10.sp,
+                                                        lineHeight = 14.5.sp,
+                                                        color = colors.text2,
+                                                        maxLines = 8,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .clip(RoundedCornerShape(6.dp))
+                                                            .background(colors.codeBg)
+                                                            .padding(6.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

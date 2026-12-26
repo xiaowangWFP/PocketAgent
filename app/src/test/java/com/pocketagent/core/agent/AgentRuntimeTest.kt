@@ -417,4 +417,198 @@ class AgentRuntimeTest {
         val toolMsgs = completed.conversationDelta.filter { it.role == "tool" }
         assertEquals(listOf("p1", "p2"), toolMsgs.map { it.toolCallId })
     }
+
+    @Test
+    fun transientRetryableError_retriesAndRecoversBeforeAnyOutput() = runTest {
+        val provider = FakeProvider(
+            listOf(
+                listOf(LlmStreamEvent.Error("NETWORK_ERROR", "failed to connect", retryable = true)),
+                listOf(LlmStreamEvent.TextDelta("恢复成功"), LlmStreamEvent.Done)
+            )
+        )
+        val runtime = AgentRuntime(
+            toolRegistry = ToolRegistry(emptyList()),
+            safetyGuard = SafetyGuard(),
+            config = AgentRunConfig(maxTransientRetries = 2, retryBaseDelayMs = 10L)
+        )
+        val events = runtime.run(provider, "sys", emptyList(), "hi").toList()
+        assertTrue(events.none { it is AgentEvent.RunError })
+        val completed = events.filterIsInstance<AgentEvent.RunCompleted>().single()
+        assertEquals("恢复成功", completed.finalText)
+    }
+
+    @Test
+    fun transientRetryableError_doesNotRetryAfterPartialTextEmitted() = runTest {
+        val provider = FakeProvider(
+            listOf(
+                listOf(
+                    LlmStreamEvent.TextDelta("前半段"),
+                    LlmStreamEvent.Error("NETWORK_ERROR", "stream dropped", retryable = true)
+                ),
+                listOf(LlmStreamEvent.TextDelta("不应重试"), LlmStreamEvent.Done)
+            )
+        )
+        val runtime = AgentRuntime(
+            toolRegistry = ToolRegistry(emptyList()),
+            safetyGuard = SafetyGuard(),
+            config = AgentRunConfig(maxTransientRetries = 2, retryBaseDelayMs = 10L)
+        )
+        val events = runtime.run(provider, "sys", emptyList(), "hi").toList()
+        val err = events.filterIsInstance<AgentEvent.RunError>().single()
+        assertEquals("NETWORK_ERROR", err.code)
+        assertTrue(events.none { it is AgentEvent.RunCompleted })
+    }
+
+    @Test
+    fun nonRetryableError_doesNotRetry() = runTest {
+        val provider = FakeProvider(
+            listOf(
+                listOf(LlmStreamEvent.Error("HTTP_401", "unauthorized", retryable = false)),
+                listOf(LlmStreamEvent.TextDelta("不应执行"), LlmStreamEvent.Done)
+            )
+        )
+        val runtime = AgentRuntime(
+            toolRegistry = ToolRegistry(emptyList()),
+            safetyGuard = SafetyGuard(),
+            config = AgentRunConfig(maxTransientRetries = 2, retryBaseDelayMs = 10L)
+        )
+        val events = runtime.run(provider, "sys", emptyList(), "hi").toList()
+        val err = events.filterIsInstance<AgentEvent.RunError>().single()
+        assertEquals("HTTP_401", err.code)
+        assertTrue(events.none { it is AgentEvent.RunCompleted })
+    }
+
+    @Test
+    fun intermediateToolNarration_foldsIntoToolStepsAndKeepsFinalAnswerClean() = runTest {
+        val provider = FakeProvider(
+            listOf(
+                listOf(
+                    LlmStreamEvent.TextDelta("先查看第一步。"),
+                    LlmStreamEvent.ToolCallCompleted(listOf(ToolCallRequest("c1", "ping", """{"step":1}"""))),
+                    LlmStreamEvent.Done
+                ),
+                listOf(
+                    LlmStreamEvent.TextDelta("再检查第二步。"),
+                    LlmStreamEvent.ToolCallCompleted(listOf(ToolCallRequest("c2", "ping", """{"step":2}"""))),
+                    LlmStreamEvent.Done
+                ),
+                listOf(
+                    LlmStreamEvent.TextDelta("这是最终结论。"),
+                    LlmStreamEvent.Done
+                )
+            )
+        )
+        val runtime = AgentRuntime(
+            toolRegistry = ToolRegistry(listOf(DummyTool("ping", RiskLevel.READ_ONLY) { _, _ -> ToolResult(true, "ok") })),
+            safetyGuard = SafetyGuard()
+        )
+        val events = runtime.run(provider, "sys", emptyList(), "go").toList()
+        val foldedEvents = events.filterIsInstance<AgentEvent.StepNarrationFolded>()
+        assertEquals(listOf("先查看第一步。", "再检查第二步。"), foldedEvents.map { it.narration })
+
+        val completed = events.filterIsInstance<AgentEvent.RunCompleted>().single()
+        assertEquals("这是最终结论。", completed.finalText)
+        assertEquals(2, completed.toolSteps.size)
+        assertEquals("先查看第一步。", completed.toolSteps[0].narration)
+        assertEquals("再检查第二步。", completed.toolSteps[1].narration)
+
+        val assistantToolTurns = completed.conversationDelta.filter {
+            it.role == "assistant" && !it.toolCalls.isNullOrEmpty()
+        }
+        assertEquals(2, assistantToolTurns.size)
+        assertEquals("先查看第一步。", assistantToolTurns[0].content)
+        assertEquals("再检查第二步。", assistantToolTurns[1].content)
+    }
+
+    @Test
+    fun defaultCircuitBreaker_allowsFourIdenticalCallsAndStopsOnFifth() = runTest {
+        val repeatedCall = LlmStreamEvent.ToolCallCompleted(
+            listOf(ToolCallRequest("id", "web_browser", """{"query":"weather"}"""))
+        )
+        val fourTimesProvider = FakeProvider(
+            List(4) { listOf(repeatedCall, LlmStreamEvent.Done) } +
+                listOf(listOf(LlmStreamEvent.TextDelta("完成"), LlmStreamEvent.Done))
+        )
+        val runtime = AgentRuntime(
+            toolRegistry = ToolRegistry(listOf(DummyTool("web_browser", RiskLevel.READ_ONLY) { _, _ -> ToolResult(true, "ok") })),
+            safetyGuard = SafetyGuard()
+        )
+        val okEvents = runtime.run(fourTimesProvider, "sys", emptyList(), "go").toList()
+        assertTrue(okEvents.none { it is AgentEvent.RunError })
+        assertEquals("完成", okEvents.filterIsInstance<AgentEvent.RunCompleted>().single().finalText)
+
+        // 5th call with differently ordered JSON keys still hashes identically and trips LOOP_BREAKER
+        val reorderedCall = LlmStreamEvent.ToolCallCompleted(
+            listOf(ToolCallRequest("id", "web_browser", """{"a":1,"b":2}"""))
+        )
+        val reorderedCallAlt = LlmStreamEvent.ToolCallCompleted(
+            listOf(ToolCallRequest("id", "web_browser", """{"b":2,"a":1}"""))
+        )
+        val fiveTimesProvider = FakeProvider(
+            listOf(
+                listOf(reorderedCall, LlmStreamEvent.Done),
+                listOf(reorderedCallAlt, LlmStreamEvent.Done),
+                listOf(reorderedCall, LlmStreamEvent.Done),
+                listOf(reorderedCallAlt, LlmStreamEvent.Done),
+                listOf(reorderedCall, LlmStreamEvent.Done)
+            )
+        )
+        val breakEvents = runtime.run(fiveTimesProvider, "sys", emptyList(), "go").toList()
+        assertEquals(4, breakEvents.filterIsInstance<AgentEvent.ToolFinished>().size)
+        assertEquals("LOOP_BREAKER", breakEvents.filterIsInstance<AgentEvent.RunError>().single().code)
+    }
+
+    @Test
+    fun defaultCircuitBreaker_differentArgsResetRepeatCount() = runTest {
+        val script = listOf(
+            listOf(LlmStreamEvent.ToolCallCompleted(listOf(ToolCallRequest("c1", "ping", """{"x":1}"""))), LlmStreamEvent.Done),
+            listOf(LlmStreamEvent.ToolCallCompleted(listOf(ToolCallRequest("c2", "ping", """{"x":1}"""))), LlmStreamEvent.Done),
+            listOf(LlmStreamEvent.ToolCallCompleted(listOf(ToolCallRequest("c3", "ping", """{"x":1}"""))), LlmStreamEvent.Done),
+            listOf(LlmStreamEvent.ToolCallCompleted(listOf(ToolCallRequest("c4", "ping", """{"x":1}"""))), LlmStreamEvent.Done),
+            listOf(LlmStreamEvent.ToolCallCompleted(listOf(ToolCallRequest("c5", "ping", """{"x":2}"""))), LlmStreamEvent.Done),
+            listOf(LlmStreamEvent.ToolCallCompleted(listOf(ToolCallRequest("c6", "ping", """{"x":1}"""))), LlmStreamEvent.Done),
+            listOf(LlmStreamEvent.ToolCallCompleted(listOf(ToolCallRequest("c7", "ping", """{"x":1}"""))), LlmStreamEvent.Done),
+            listOf(LlmStreamEvent.ToolCallCompleted(listOf(ToolCallRequest("c8", "ping", """{"x":1}"""))), LlmStreamEvent.Done),
+            listOf(LlmStreamEvent.ToolCallCompleted(listOf(ToolCallRequest("c9", "ping", """{"x":1}"""))), LlmStreamEvent.Done),
+            listOf(LlmStreamEvent.TextDelta("ok"), LlmStreamEvent.Done)
+        )
+        val runtime = AgentRuntime(
+            toolRegistry = ToolRegistry(listOf(DummyTool("ping", RiskLevel.READ_ONLY) { _, _ -> ToolResult(true, "pong") })),
+            safetyGuard = SafetyGuard()
+        )
+        val events = runtime.run(FakeProvider(script), "sys", emptyList(), "go").toList()
+        assertTrue(events.none { it is AgentEvent.RunError })
+        assertEquals("ok", events.filterIsInstance<AgentEvent.RunCompleted>().single().finalText)
+    }
+
+    @Test
+    fun defaultCircuitBreaker_consecutiveErrorsBreakOnFifthAndResetOnSuccess() = runTest {
+        var callIndex = 0
+        val failingTool = DummyTool("flaky", RiskLevel.READ_ONLY) { _, _ ->
+            callIndex++
+            ToolResult(false, "error #$callIndex")
+        }
+        val fiveFailScript = (1..5).map { i ->
+            listOf(LlmStreamEvent.ToolCallCompleted(listOf(ToolCallRequest("e$i", "flaky", """{"i":$i}"""))), LlmStreamEvent.Done)
+        }
+        val runtime = AgentRuntime(ToolRegistry(listOf(failingTool)), SafetyGuard())
+        val breakEvents = runtime.run(FakeProvider(fiveFailScript), "sys", emptyList(), "go").toList()
+        assertEquals(5, breakEvents.filterIsInstance<AgentEvent.ToolFinished>().size)
+        val err = breakEvents.filterIsInstance<AgentEvent.RunError>().single()
+        assertEquals("LOOP_BREAKER", err.code)
+        assertTrue(err.message.contains("报错"))
+
+        var stepCounter = 0
+        val recoverTool = DummyTool("flaky", RiskLevel.READ_ONLY) { _, _ ->
+            stepCounter++
+            if (stepCounter == 5) ToolResult(true, "recovered") else ToolResult(false, "boom")
+        }
+        val recoverScript = (1..9).map { i ->
+            listOf(LlmStreamEvent.ToolCallCompleted(listOf(ToolCallRequest("r$i", "flaky", """{"i":$i}"""))), LlmStreamEvent.Done)
+        } + listOf(listOf(LlmStreamEvent.TextDelta("done"), LlmStreamEvent.Done))
+        val recoverRuntime = AgentRuntime(ToolRegistry(listOf(recoverTool)), SafetyGuard())
+        val okEvents = recoverRuntime.run(FakeProvider(recoverScript), "sys", emptyList(), "go").toList()
+        assertTrue(okEvents.none { it is AgentEvent.RunError })
+        assertEquals("done", okEvents.filterIsInstance<AgentEvent.RunCompleted>().single().finalText)
+    }
 }

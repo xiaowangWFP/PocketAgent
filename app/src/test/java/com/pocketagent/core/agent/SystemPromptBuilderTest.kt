@@ -129,4 +129,32 @@ class SystemPromptBuilderTest {
         assertTrue(result.contains("总是使用简洁分点中文回答。"))
         assertTrue(result.indexOf("核心规范") < result.indexOf("invoice-skill"))
     }
+
+    @Test
+    fun buildDefaultPrompt_thinkingLanguageDirective_matchesQueryAndPreservesKvPrefix() {
+        val zh1 = builder.buildDefaultPrompt(
+            hasAllFilesAccess = true,
+            memories = sampleMemories,
+            now = fixedTime,
+            userQueryHint = "帮我查一下下载目录的PDF"
+        )
+        val zh2 = builder.buildDefaultPrompt(
+            hasAllFilesAccess = true,
+            memories = sampleMemories,
+            now = fixedTime,
+            userQueryHint = "今天北京天气怎么样？"
+        )
+        assertTrue(zh1.contains("内部思考过程（thinking / reasoning）与最终答复均优先使用用户提问时的语言"))
+        assertTrue(zh1.contains("当前用户提问语言为中文：请优先使用中文输出思考过程"))
+        assertEquals(zh1, zh2)
+
+        val en = builder.buildDefaultPrompt(
+            hasAllFilesAccess = true,
+            memories = sampleMemories,
+            now = fixedTime,
+            userQueryHint = "Summarize the latest PDF in Downloads"
+        )
+        assertTrue(en.contains("请优先使用与用户当前提问一致的语言输出思考过程"))
+        assertFalse(en.contains("当前用户提问语言为中文"))
+    }
 }

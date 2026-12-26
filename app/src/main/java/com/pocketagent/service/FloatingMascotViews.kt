@@ -47,6 +47,20 @@ class SpeechBubbleDrawable(
     }
 
     private val bubblePath = Path()
+    private var customTailCenterY: Float? = null
+    private var tailOnRight: Boolean = true
+
+    fun setTailCenterY(yPx: Float?) {
+        if (customTailCenterY == yPx) return
+        customTailCenterY = yPx
+        invalidateSelf()
+    }
+
+    fun setTailSide(onRight: Boolean) {
+        if (tailOnRight == onRight) return
+        tailOnRight = onRight
+        invalidateSelf()
+    }
 
     fun setApprovalMode(approval: Boolean) {
         if (approvalMode == approval) return
@@ -64,28 +78,48 @@ class SpeechBubbleDrawable(
         if (b.isEmpty) return
 
         val halfStroke = strokeWidth / 2f
-        val left = b.left + halfStroke
+        val left = if (tailOnRight) b.left + halfStroke else b.left + tailWidth + halfStroke
+        val right = if (tailOnRight) {
+            (b.right - tailWidth - halfStroke).coerceAtLeast(left + cornerRadius * 2f)
+        } else {
+            (b.right - halfStroke).coerceAtLeast(left + cornerRadius * 2f)
+        }
         val top = b.top + halfStroke
-        val right = (b.right - tailWidth - halfStroke).coerceAtLeast(left + cornerRadius * 2f)
         val bottom = (b.bottom - halfStroke).coerceAtLeast(top + cornerRadius * 2f)
         val r = cornerRadius.coerceAtMost((bottom - top) / 2f).coerceAtMost((right - left) / 2f)
-        val tailTipX = b.right - halfStroke
-        val centerY = ((top + bottom) / 2f)
+        val centerY = (customTailCenterY ?: ((top + bottom) / 2f))
             .coerceIn(top + r + tailHalfHeight, (bottom - r - tailHalfHeight).coerceAtLeast(top + r + tailHalfHeight))
 
         bubblePath.reset()
-        bubblePath.moveTo(left + r, top)
-        bubblePath.lineTo(right - r, top)
-        bubblePath.quadTo(right, top, right, top + r)
-        bubblePath.lineTo(right, (centerY - tailHalfHeight).coerceAtLeast(top + r))
-        bubblePath.lineTo(tailTipX, centerY)
-        bubblePath.lineTo(right, (centerY + tailHalfHeight).coerceAtMost(bottom - r))
-        bubblePath.lineTo(right, bottom - r)
-        bubblePath.quadTo(right, bottom, right - r, bottom)
-        bubblePath.lineTo(left + r, bottom)
-        bubblePath.quadTo(left, bottom, left, bottom - r)
-        bubblePath.lineTo(left, top + r)
-        bubblePath.quadTo(left, top, left + r, top)
+        if (tailOnRight) {
+            val tailTipX = b.right - halfStroke
+            bubblePath.moveTo(left + r, top)
+            bubblePath.lineTo(right - r, top)
+            bubblePath.quadTo(right, top, right, top + r)
+            bubblePath.lineTo(right, (centerY - tailHalfHeight).coerceAtLeast(top + r))
+            bubblePath.lineTo(tailTipX, centerY)
+            bubblePath.lineTo(right, (centerY + tailHalfHeight).coerceAtMost(bottom - r))
+            bubblePath.lineTo(right, bottom - r)
+            bubblePath.quadTo(right, bottom, right - r, bottom)
+            bubblePath.lineTo(left + r, bottom)
+            bubblePath.quadTo(left, bottom, left, bottom - r)
+            bubblePath.lineTo(left, top + r)
+            bubblePath.quadTo(left, top, left + r, top)
+        } else {
+            val tailTipX = b.left + halfStroke
+            bubblePath.moveTo(left + r, top)
+            bubblePath.lineTo(right - r, top)
+            bubblePath.quadTo(right, top, right, top + r)
+            bubblePath.lineTo(right, bottom - r)
+            bubblePath.quadTo(right, bottom, right - r, bottom)
+            bubblePath.lineTo(left + r, bottom)
+            bubblePath.quadTo(left, bottom, left, bottom - r)
+            bubblePath.lineTo(left, (centerY + tailHalfHeight).coerceAtMost(bottom - r))
+            bubblePath.lineTo(tailTipX, centerY)
+            bubblePath.lineTo(left, (centerY - tailHalfHeight).coerceAtLeast(top + r))
+            bubblePath.lineTo(left, top + r)
+            bubblePath.quadTo(left, top, left + r, top)
+        }
         bubblePath.close()
 
         canvas.drawPath(bubblePath, fillPaint)
@@ -93,12 +127,21 @@ class SpeechBubbleDrawable(
     }
 
     override fun getPadding(padding: Rect): Boolean {
-        padding.set(
-            innerPadH.toInt(),
-            innerPadV.toInt(),
-            (tailWidth + innerPadH).toInt(),
-            innerPadV.toInt()
-        )
+        if (tailOnRight) {
+            padding.set(
+                innerPadH.toInt(),
+                innerPadV.toInt(),
+                (tailWidth + innerPadH).toInt(),
+                innerPadV.toInt()
+            )
+        } else {
+            padding.set(
+                (tailWidth + innerPadH).toInt(),
+                innerPadV.toInt(),
+                innerPadH.toInt(),
+                innerPadV.toInt()
+            )
+        }
         return true
     }
 

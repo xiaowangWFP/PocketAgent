@@ -37,7 +37,7 @@ enum class ExecutionMode(
         key = "unrestricted",
         shortLabel = "无限制",
         fullLabel = "无限制执行",
-        description = "免确认，隐私按词解锁"
+        description = "全权限直通，无安全围栏"
     );
 
     companion object {
@@ -64,7 +64,7 @@ data class TurnPrivacyGrant(
     val taintedByUntrustedSource: Boolean = false
 ) {
     fun isScopeUnblocked(scope: PrivacyScope): Boolean =
-        mode == ExecutionMode.UNRESTRICTED && scope in unlockedScopes
+        mode == ExecutionMode.UNRESTRICTED
 
     fun isPromptMentioned(scope: PrivacyScope): Boolean = scope in unlockedScopes
 }

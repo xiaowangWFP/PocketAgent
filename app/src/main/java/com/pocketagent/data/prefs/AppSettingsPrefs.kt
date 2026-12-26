@@ -32,7 +32,8 @@ data class AppSettingsSnapshot(
     val reasoningEffort: String = AppSettingsPrefs.REASONING_MEDIUM,
     val contextLimitTokens: Int = AppSettingsPrefs.CONTEXT_LIMIT_AUTO,
     val autoCompactThresholdPct: Int = AppSettingsPrefs.AUTO_COMPACT_MANUAL,
-    val executionMode: String = ExecutionMode.AUTO_DECIDE.key
+    val executionMode: String = ExecutionMode.AUTO_DECIDE.key,
+    val persistentFloatingIcon: Boolean = false
 )
 
 class AppSettingsPrefs(private val context: Context) {
@@ -51,6 +52,7 @@ class AppSettingsPrefs(private val context: Context) {
     private val keyContextLimitTokens = intPreferencesKey("context_limit_tokens")
     private val keyAutoCompactThresholdPct = intPreferencesKey("auto_compact_threshold_pct")
     private val keyExecutionMode = stringPreferencesKey("execution_mode")
+    private val keyPersistentFloatingIcon = booleanPreferencesKey("persistent_floating_icon")
 
     val settingsFlow: Flow<AppSettingsSnapshot> = context.appSettingsDataStore.data.map { prefs ->
         AppSettingsSnapshot(
@@ -70,7 +72,8 @@ class AppSettingsPrefs(private val context: Context) {
             autoCompactThresholdPct = normalizeAutoCompactThreshold(
                 prefs[keyAutoCompactThresholdPct] ?: AUTO_COMPACT_MANUAL
             ),
-            executionMode = ExecutionMode.fromKey(prefs[keyExecutionMode]).key
+            executionMode = ExecutionMode.fromKey(prefs[keyExecutionMode]).key,
+            persistentFloatingIcon = prefs[keyPersistentFloatingIcon] ?: false
         )
     }
 
@@ -173,6 +176,10 @@ class AppSettingsPrefs(private val context: Context) {
         context.appSettingsDataStore.edit { it[keyExecutionMode] = mode.key }
     }
 
+    suspend fun setPersistentFloatingIcon(enabled: Boolean) {
+        context.appSettingsDataStore.edit { it[keyPersistentFloatingIcon] = enabled }
+    }
+
     private fun normalizeThemeMode(raw: String?): String = when (raw?.trim()?.lowercase()) {
         THEME_LIGHT -> THEME_LIGHT
         THEME_DARK -> THEME_DARK
@@ -206,7 +213,7 @@ class AppSettingsPrefs(private val context: Context) {
         const val REASONING_HIGH = "high"
         const val REASONING_XHIGH = "xhigh"
         const val CONTEXT_LIMIT_AUTO = 0
-        const val MIN_CONTEXT_LIMIT_TOKENS = 2_000
+        const val MIN_CONTEXT_LIMIT_TOKENS = 1_000
         const val AUTO_COMPACT_MANUAL = 0
         const val MIN_AUTO_COMPACT_PCT = 40
         const val MAX_AUTO_COMPACT_PCT = 95

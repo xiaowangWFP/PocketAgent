@@ -37,9 +37,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.pocketagent.core.llm.ModelCapabilityCatalog
+import com.pocketagent.core.llm.ResolvedModelCapabilities
 import com.pocketagent.ui.theme.PocketTheme
 
 @Composable
@@ -51,7 +55,8 @@ fun ModelPickerDialog(
     errorMessage: String?,
     onRefresh: () -> Unit,
     onSelect: (String) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    modelCapabilities: Map<String, ResolvedModelCapabilities> = emptyMap()
 ) {
     val colors = PocketTheme.colors
     var query by remember { mutableStateOf("") }
@@ -204,16 +209,50 @@ fun ModelPickerDialog(
                                         .padding(horizontal = 12.dp, vertical = 10.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text(
-                                        text = id,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                        color = if (selected) colors.accentStrong
-                                        else colors.text,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f)
-                                    )
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            text = id,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                            color = if (selected) colors.accentStrong
+                                            else colors.text,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        val cap = modelCapabilities[id]
+                                        if (cap != null) {
+                                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(4.dp))
+                                                        .background(colors.surface2)
+                                                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                                                ) {
+                                                    Text(
+                                                        text = ModelCapabilityCatalog.formatContextLimitLabel(cap.maxContextTokens),
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontSize = 9.5.sp,
+                                                        color = colors.text3
+                                                    )
+                                                }
+                                                if (cap.supportsReasoning && cap.isKnownModel) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .clip(RoundedCornerShape(4.dp))
+                                                            .background(colors.accentSoft.copy(alpha = 0.7f))
+                                                            .padding(horizontal = 4.dp, vertical = 1.dp)
+                                                    ) {
+                                                        Text(
+                                                            text = "思考",
+                                                            fontSize = 9.5.sp,
+                                                            fontWeight = FontWeight.Medium,
+                                                            color = colors.accentStrong
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                     if (selected) {
                                         Spacer(modifier = Modifier.width(6.dp))
                                         Icon(

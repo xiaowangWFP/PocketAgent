@@ -21,8 +21,10 @@ import com.pocketagent.core.agent.AgentRunConfig
 import com.pocketagent.core.agent.AgentRuntime
 import com.pocketagent.core.agent.ExecutionMode
 import com.pocketagent.core.agent.SafetyGuard
+import com.pocketagent.core.llm.ModelCapabilityCatalog
 import com.pocketagent.data.db.ChatMessageEntity
 import com.pocketagent.data.db.ChatSessionEntity
+import com.pocketagent.data.prefs.AppSettingsPrefs
 import com.pocketagent.tools.phoneuse.AgentAccessibilityService
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.encodeToString
@@ -121,8 +123,21 @@ class ScheduledTaskWorker(
                         tool.name != "scheduled_task"
                 }
             },
-            reasoningEffortProvider = { settings.reasoningEffort },
-            contextLimitProvider = { settings.contextLimitTokens },
+            reasoningEffortProvider = {
+                val resolved = container.modelRouter.resolveCapabilities(profile)
+                ModelCapabilityCatalog.resolveEffectiveReasoningEffort(
+                    requested = settings.reasoningEffort,
+                    supportedEfforts = resolved.supportedReasoningEfforts
+                )
+            },
+            contextLimitProvider = {
+                val modelMax = container.modelRouter.resolveCapabilities(profile).maxContextTokens
+                if (settings.contextLimitTokens > 0) {
+                    settings.contextLimitTokens.coerceIn(AppSettingsPrefs.MIN_CONTEXT_LIMIT_TOKENS, modelMax)
+                } else {
+                    modelMax
+                }
+            },
             dynamicToolsProvider = { container.pluginManager.buildDynamicTools() },
             executionModeProvider = { execMode },
             privacyDirectoriesProvider = { settings.privacyDirectories }

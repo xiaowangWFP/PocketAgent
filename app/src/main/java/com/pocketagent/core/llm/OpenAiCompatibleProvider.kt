@@ -11,6 +11,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -345,35 +346,39 @@ class OpenAiCompatibleProvider(
         }
     }
 
-    override suspend fun fetchAvailableModels(): Result<List<String>> = withContext(Dispatchers.IO) {
-        val baseUrl = profile.baseUrl?.trim()?.trimEnd('/')
-        if (baseUrl.isNullOrBlank()) {
-            return@withContext Result.failure(IllegalArgumentException("Base URL 不能为空"))
-        }
-        val reqBuilder = Request.Builder()
-            .url("$baseUrl/models")
-            .get()
-        if (!apiKey.isNullOrBlank()) {
-            reqBuilder.header("Authorization", "Bearer $apiKey")
-        }
-        runCatching {
-            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                val raw = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    error("HTTP ${resp.code}: ${sanitizeMessage(raw.take(200))}")
-                }
-                val parsed = parseModelsResponse(raw)
-                if (parsed.isEmpty()) {
-                    error("服务未返回可用模型列表，请手动输入 Model ID")
-                }
-                parsed
-            }
-        }.recoverCatching { err ->
-            throw IllegalStateException(sanitizeMessage(err.message ?: "拉取模型列表失败"), err)
-        }
-    }
+    override suspend fun fetchAvailableModels(): Result<List<String>> =
+        fetchAvailableModelsWithMetadata().map { list -> list.map { it.id } }
 
-    private fun parseModelsResponse(raw: String): List<String> {
+    override suspend fun fetchAvailableModelsWithMetadata(): Result<List<RemoteModelMetadata>> =
+        withContext(Dispatchers.IO) {
+            val baseUrl = profile.baseUrl?.trim()?.trimEnd('/')
+            if (baseUrl.isNullOrBlank()) {
+                return@withContext Result.failure(IllegalArgumentException("Base URL 不能为空"))
+            }
+            val reqBuilder = Request.Builder()
+                .url("$baseUrl/models")
+                .get()
+            if (!apiKey.isNullOrBlank()) {
+                reqBuilder.header("Authorization", "Bearer $apiKey")
+            }
+            runCatching {
+                httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        error("HTTP ${resp.code}: ${sanitizeMessage(raw.take(200))}")
+                    }
+                    val parsed = parseModelsMetadataResponse(raw)
+                    if (parsed.isEmpty()) {
+                        error("服务未返回可用模型列表，请手动输入 Model ID")
+                    }
+                    parsed
+                }
+            }.recoverCatching { err ->
+                throw IllegalStateException(sanitizeMessage(err.message ?: "拉取模型列表失败"), err)
+            }
+        }
+
+    internal fun parseModelsMetadataResponse(raw: String): List<RemoteModelMetadata> {
         val element = runCatching { json.parseToJsonElement(raw) }.getOrNull() ?: return emptyList()
         val array = when (element) {
             is JsonArray -> element
@@ -381,16 +386,150 @@ class OpenAiCompatibleProvider(
             else -> null
         } ?: return emptyList()
 
-        return array.mapNotNull { item ->
-            when (item) {
-                is JsonPrimitive -> item.contentOrNull?.trim()
-                is JsonObject -> {
-                    (item["id"] as? JsonPrimitive)?.contentOrNull?.trim()
-                        ?: (item["name"] as? JsonPrimitive)?.contentOrNull?.trim()
+        val now = System.currentTimeMillis()
+        val merged = linkedMapOf<String, RemoteModelMetadata>()
+
+        for (item in array) {
+            val meta = when (item) {
+                is JsonPrimitive -> {
+                    val id = item.contentOrNull?.trim().orEmpty()
+                    if (id.isEmpty()) null else RemoteModelMetadata(id = id, fetchedAt = now)
                 }
+                is JsonObject -> parseSingleModelObject(item, now)
                 else -> null
-            }?.takeIf { it.isNotEmpty() }
-        }.distinct().sorted()
+            } ?: continue
+
+            val prev = merged[meta.id]
+            merged[meta.id] = if (prev == null) {
+                meta
+            } else {
+                prev.copy(
+                    contextLength = prev.contextLength ?: meta.contextLength,
+                    supportsReasoning = prev.supportsReasoning ?: meta.supportsReasoning,
+                    supportedReasoningEfforts = prev.supportedReasoningEfforts ?: meta.supportedReasoningEfforts,
+                    supportsVision = prev.supportsVision ?: meta.supportsVision,
+                    supportsToolCalling = prev.supportsToolCalling ?: meta.supportsToolCalling
+                )
+            }
+        }
+        return merged.values.sortedBy { it.id }
+    }
+
+    private fun parseSingleModelObject(obj: JsonObject, fetchedAt: Long): RemoteModelMetadata? {
+        val id = (obj["id"] as? JsonPrimitive)?.contentOrNull?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: (obj["name"] as? JsonPrimitive)?.contentOrNull?.trim()
+                ?.takeIf { it.isNotEmpty() }
+            ?: return null
+
+        val topProvider = obj["top_provider"] as? JsonObject
+        val limitsObj = obj["limits"] as? JsonObject
+        val archObj = obj["architecture"] as? JsonObject
+        val capObj = obj["capabilities"] as? JsonObject
+        val capArray = obj["capabilities"] as? JsonArray
+        val supportedParams = obj["supported_parameters"] as? JsonArray
+        val tagsArray = obj["tags"] as? JsonArray
+        val featuresArray = obj["features"] as? JsonArray
+
+        fun extractPositiveContext(container: JsonObject?, vararg keys: String): Int? {
+            if (container == null) return null
+            for (key in keys) {
+                val prim = container[key] as? JsonPrimitive ?: continue
+                val value = prim.intOrNull ?: prim.contentOrNull?.toIntOrNull() ?: continue
+                if (value >= 1_000) return value
+            }
+            return null
+        }
+
+        val contextLength = extractPositiveContext(
+            obj,
+            "context_length",
+            "input_token_limit",
+            "inputTokenLimit",
+            "max_context_length",
+            "max_model_len",
+            "context_window",
+            "max_input_tokens"
+        ) ?: extractPositiveContext(topProvider, "context_length", "max_context_length")
+            ?: extractPositiveContext(limitsObj, "context", "context_length", "input_tokens", "max_input_tokens")
+            ?: extractPositiveContext(capObj, "context_length", "context_window")
+            ?: extractPositiveContext(archObj, "context_length")
+
+        fun extractEffortArray(container: JsonObject?, vararg keys: String): List<String>? {
+            if (container == null) return null
+            for (key in keys) {
+                val arr = container[key] as? JsonArray ?: continue
+                val values = arr.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+                val normalized = ModelCapabilityCatalog.normalizeEfforts(values)
+                if (normalized != null && normalized.isNotEmpty()) return normalized
+            }
+            return null
+        }
+
+        val supportedEfforts = extractEffortArray(
+            obj,
+            "supported_reasoning_efforts",
+            "reasoning_efforts",
+            "reasoning_levels",
+            "supported_thinking_levels"
+        ) ?: extractEffortArray(
+            capObj,
+            "supported_reasoning_efforts",
+            "reasoning_efforts",
+            "reasoning_levels",
+            "supported_thinking_levels"
+        )
+
+        fun arrayHasAny(arr: JsonArray?, vararg tokens: String): Boolean {
+            if (arr == null) return false
+            val set = arr.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase() }.toSet()
+            return tokens.any { it in set }
+        }
+
+        fun extractBool(container: JsonObject?, vararg keys: String): Boolean? {
+            if (container == null) return null
+            for (key in keys) {
+                val prim = container[key] as? JsonPrimitive ?: continue
+                prim.booleanOrNull?.let { return it }
+            }
+            return null
+        }
+
+        val supportsReasoning = when {
+            supportedEfforts != null -> true
+            extractBool(obj, "supports_reasoning", "supports_thinking", "reasoning", "thinking") != null ->
+                extractBool(obj, "supports_reasoning", "supports_thinking", "reasoning", "thinking")
+            extractBool(capObj, "reasoning", "thinking", "supports_reasoning", "supports_thinking") != null ->
+                extractBool(capObj, "reasoning", "thinking", "supports_reasoning", "supports_thinking")
+            supportedParams != null ->
+                arrayHasAny(supportedParams, "reasoning", "include_reasoning", "reasoning_effort")
+            capArray != null ->
+                arrayHasAny(capArray, "thinking", "reasoning")
+            tagsArray != null && arrayHasAny(tagsArray, "thinking", "reasoning") -> true
+            featuresArray != null && arrayHasAny(featuresArray, "thinking", "reasoning") -> true
+            else -> null
+        }
+
+        val inputModalities = archObj?.get("input_modalities") as? JsonArray
+        val supportsVision = extractBool(obj, "supports_vision", "vision")
+            ?: extractBool(capObj, "vision", "supports_vision")
+            ?: if (inputModalities != null) arrayHasAny(inputModalities, "image") else null
+            ?: if (capArray != null && arrayHasAny(capArray, "vision")) true else null
+
+        val supportsTools = extractBool(obj, "supports_tools", "supports_tool_calling", "tool_calling")
+            ?: extractBool(capObj, "tools", "tool_calling", "supports_tools")
+            ?: if (supportedParams != null) arrayHasAny(supportedParams, "tools", "tool_choice") else null
+            ?: if (capArray != null && arrayHasAny(capArray, "tools")) true else null
+
+        return RemoteModelMetadata(
+            id = id,
+            contextLength = contextLength,
+            supportsReasoning = supportsReasoning,
+            supportedReasoningEfforts = supportedEfforts,
+            supportsVision = supportsVision,
+            supportsToolCalling = supportsTools,
+            fetchedAt = fetchedAt
+        )
     }
 
     override suspend fun describeImage(imageBase64Jpeg: String, prompt: String): Result<String> =

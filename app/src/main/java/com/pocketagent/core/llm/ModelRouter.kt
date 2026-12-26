@@ -5,20 +5,22 @@ import com.pocketagent.data.db.ModelProfileEntity
 import com.pocketagent.data.prefs.AppSettingsPrefs
 import com.pocketagent.data.prefs.SecurePrefs
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.map
 import okhttp3.OkHttpClient
 import java.io.File
 import java.net.URI
-import java.util.concurrent.ConcurrentHashMap
 
 class ModelRouter(
     private val dao: ModelProfileDao,
     private val securePrefs: SecurePrefs,
     private val settingsPrefs: AppSettingsPrefs,
     private val httpClient: OkHttpClient,
-    private val localBackend: LocalInferenceBackend
+    private val localBackend: LocalInferenceBackend,
+    private val metadataCache: ModelMetadataCache = ModelMetadataCache(null)
 ) {
-    private val modelListCache = ConcurrentHashMap<String, List<String>>()
+    val metadataCacheFlow: StateFlow<Map<String, Map<String, RemoteModelMetadata>>> =
+        metadataCache.cacheFlow
 
     fun observeProfiles(): Flow<List<ModelProfile>> =
         dao.observeAll().map { list -> list.map { it.toDomain() } }
@@ -91,25 +93,83 @@ class ModelRouter(
         val cleaned = newModelId.trim()
         if (cleaned.isEmpty()) return
         val existing = dao.getAllSync().firstOrNull { it.id == profileId } ?: return
-        dao.upsert(existing.copy(modelId = cleaned, isActive = if (activate) true else existing.isActive))
+        val existingDomain = existing.toDomain()
+        val resolved = resolveCapabilitiesForModel(
+            baseUrl = existingDomain.baseUrl,
+            modelId = cleaned,
+            type = existingDomain.type,
+            fallback = existingDomain.capabilities
+        )
+        val syncedContext = if (resolved.isKnownModel) {
+            resolved.maxContextTokens
+        } else {
+            existing.maxContextTokens
+        }
+        val syncedVision = if (resolved.fromRemoteMetadata || resolved.isKnownModel) {
+            resolved.supportsVision
+        } else {
+            existing.supportsVision
+        }
+        dao.upsert(
+            existing.copy(
+                modelId = cleaned,
+                maxContextTokens = syncedContext,
+                supportsVision = syncedVision,
+                isActive = if (activate) true else existing.isActive
+            )
+        )
         if (activate) {
             dao.setActive(profileId)
         }
+    }
+
+    fun resolveCapabilities(profile: ModelProfile): ResolvedModelCapabilities =
+        resolveCapabilitiesForModel(
+            baseUrl = profile.baseUrl,
+            modelId = profile.modelId,
+            type = profile.type,
+            fallback = profile.capabilities
+        )
+
+    fun resolveCapabilitiesForModel(
+        baseUrl: String?,
+        modelId: String,
+        type: ProviderType = ProviderType.OPENAI_COMPATIBLE,
+        fallback: ModelCapabilities = ModelCapabilities()
+    ): ResolvedModelCapabilities {
+        val remoteMeta = if (type == ProviderType.OPENAI_COMPATIBLE) {
+            metadataCache.getModel(baseUrl, modelId)
+        } else null
+        return ModelCapabilityCatalog.resolve(
+            modelId = modelId,
+            providerType = type,
+            fallbackCapabilities = fallback,
+            remoteMeta = remoteMeta
+        )
     }
 
     suspend fun fetchModels(
         profile: ModelProfile,
         plainKeyOverride: String? = null,
         forceRefresh: Boolean = false
-    ): Result<List<String>> {
-        val cacheKey = profile.baseUrl?.trim()?.trimEnd('/')?.lowercase().orEmpty()
-        if (!forceRefresh && cacheKey.isNotEmpty() && plainKeyOverride.isNullOrBlank()) {
-            modelListCache[cacheKey]?.let { return Result.success(it) }
+    ): Result<List<String>> =
+        fetchModelsWithMetadata(profile, plainKeyOverride, forceRefresh)
+            .map { list -> list.map { it.id } }
+
+    suspend fun fetchModelsWithMetadata(
+        profile: ModelProfile,
+        plainKeyOverride: String? = null,
+        forceRefresh: Boolean = false
+    ): Result<List<RemoteModelMetadata>> {
+        if (!forceRefresh && plainKeyOverride.isNullOrBlank()) {
+            metadataCache.getEndpointModels(profile.baseUrl)?.let { cached ->
+                return Result.success(cached.sortedBy { it.id })
+            }
         }
-        val res = createProviderWithPlainKey(profile, plainKeyOverride).fetchAvailableModels()
+        val res = createProviderWithPlainKey(profile, plainKeyOverride).fetchAvailableModelsWithMetadata()
         res.onSuccess { list ->
-            if (cacheKey.isNotEmpty() && list.isNotEmpty()) {
-                modelListCache[cacheKey] = list
+            if (list.isNotEmpty()) {
+                metadataCache.putEndpointModels(profile.baseUrl, list)
             }
         }
         return res

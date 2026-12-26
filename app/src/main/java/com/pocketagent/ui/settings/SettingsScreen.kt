@@ -121,7 +121,6 @@ fun SettingsScreen(
     container: AppContainer,
     onBack: () -> Unit = {},
     onOpenPlugins: () -> Unit = {},
-    onOpenAutomations: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -170,7 +169,6 @@ fun SettingsScreen(
     val memories by container.database.userMemoryDao().observeAll()
         .collectAsStateWithLifecycle(initialValue = emptyList())
     val pluginState by container.pluginManager.state.collectAsStateWithLifecycle()
-    val scheduledTasks by container.scheduledTaskManager.tasks.collectAsStateWithLifecycle()
 
     var customPromptDraft by remember(settings.customSystemPrompt) { mutableStateOf(settings.customSystemPrompt) }
     var showPromptPreview by remember { mutableStateOf(false) }
@@ -957,7 +955,6 @@ fun SettingsScreen(
                 val enabledSkillCount = pluginState.skills.count { it.enabled }
                 val enabledMcpToolsCount = pluginState.mcpServers.filter { it.enabled }.sumOf { it.cachedTools.size }
                 val enabledHttpCount = pluginState.httpServices.count { it.enabled }
-                val enabledTaskCount = scheduledTasks.count { it.enabled }
                 val currentMode = ExecutionMode.fromKey(settings.executionMode)
                 val grantedPermissionsCount = listOf(
                     hasAllFilesAccess,
@@ -1324,18 +1321,6 @@ fun SettingsScreen(
                         } else null,
                         accentIcon = true,
                         onClick = onOpenPlugins,
-                        trailing = { ChevronTrailing(expanded = false) }
-                    )
-
-                    RowDivider()
-
-                    // 定时任务
-                    SettingsRow(
-                        icon = AppIcons.AlarmClock,
-                        label = "定时任务",
-                        subtitle = if (scheduledTasks.isEmpty()) null else "已启用 $enabledTaskCount / ${scheduledTasks.size}",
-                        accentIcon = true,
-                        onClick = onOpenAutomations,
                         trailing = { ChevronTrailing(expanded = false) }
                     )
 

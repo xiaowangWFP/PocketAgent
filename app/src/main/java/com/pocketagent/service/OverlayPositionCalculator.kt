@@ -11,7 +11,57 @@ data class BubblePlacement(
     val tailCenterYInBubble: Float
 )
 
+data class ResizedBubbleBounds(
+    val windowX: Int,
+    val windowY: Int,
+    val width: Int,
+    val height: Int
+)
+
 object OverlayPositionCalculator {
+
+    fun computeResizedBubbleFromBottomLeft(
+        startX: Int,
+        startY: Int,
+        startW: Int,
+        startH: Int,
+        dx: Int,
+        dy: Int,
+        minW: Int,
+        maxW: Int,
+        minH: Int,
+        maxH: Int,
+        screenW: Int,
+        screenH: Int,
+        safeLeft: Int,
+        safeTop: Int,
+        safeRight: Int,
+        safeBottom: Int
+    ): ResizedBubbleBounds {
+        val anchorRight = startX + startW
+        val effectiveMaxW = minOf(
+            maxW,
+            (anchorRight - safeLeft).coerceAtLeast(minW),
+            (screenW - safeLeft - safeRight).coerceAtLeast(minW)
+        )
+        val newW = (startW - dx).coerceIn(minW, effectiveMaxW)
+        val newX = (anchorRight - newW).coerceIn(safeLeft, (screenW - safeRight - newW).coerceAtLeast(safeLeft))
+
+        val effectiveMaxH = minOf(
+            maxH,
+            (screenH - safeBottom - startY).coerceAtLeast(minH),
+            (screenH - safeTop - safeBottom).coerceAtLeast(minH)
+        )
+        val newH = (startH + dy).coerceIn(minH, effectiveMaxH)
+        val newY = startY.coerceIn(safeTop, (screenH - safeBottom - newH).coerceAtLeast(safeTop))
+
+        return ResizedBubbleBounds(
+            windowX = newX,
+            windowY = newY,
+            width = newW,
+            height = newH
+        )
+    }
 
     fun clampMascotPosition(
         x: Int,

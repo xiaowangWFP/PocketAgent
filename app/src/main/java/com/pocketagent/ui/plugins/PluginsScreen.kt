@@ -80,6 +80,9 @@ import com.pocketagent.ui.theme.PocketTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
 import java.util.UUID
 
 @Composable
@@ -190,7 +193,7 @@ fun PluginsScreen(
                             )
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedButton(
-                                    onClick = { skillMdPicker.launch(arrayOf("text/*", "application/octet-stream")) },
+                                    onClick = { skillMdPicker.launch(arrayOf("*/*")) },
                                     shape = RoundedCornerShape(10.dp),
                                     border = BorderStroke(1.dp, colors.border),
                                     modifier = Modifier.weight(1f)
@@ -574,9 +577,15 @@ private fun McpServerCard(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
-                    text = "已发现 ${server.cachedTools.size} 个工具${if (isExpanded) " ▲" else " ▼"}",
+                    text = if (server.cachedTools.isEmpty()) {
+                        if (server.lastError.isNullOrBlank()) "尚未同步工具 · 点击右侧「同步工具」拉取"
+                        else "0 个工具"
+                    } else {
+                        "已发现 ${server.cachedTools.size} 个工具${if (isExpanded) " ▲" else " ▼"}"
+                    },
                     fontSize = 11.5.sp,
-                    color = colors.text2
+                    color = colors.text2,
+                    modifier = Modifier.weight(1f)
                 )
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     TextButton(onClick = onSync, enabled = !isSyncing) {
@@ -1038,6 +1047,7 @@ private fun HttpServiceEditDialog(
     onSave: (HttpServicePlugin, String?) -> Unit
 ) {
     val colors = PocketTheme.colors
+    val scope = rememberCoroutineScope()
     val serviceId = remember(initial) { initial?.id ?: "http_${UUID.randomUUID().toString().take(8)}" }
 
     var name by remember { mutableStateOf(initial?.name.orEmpty()) }
@@ -1071,6 +1081,32 @@ private fun HttpServiceEditDialog(
             }
         )
     }
+    var testArgsJson by remember { mutableStateOf("{}") }
+    var testing by remember { mutableStateOf(false) }
+    var testResult by remember { mutableStateOf<String?>(null) }
+
+    fun buildDraft(): HttpServicePlugin = HttpServicePlugin(
+        id = serviceId,
+        name = name.trim(),
+        toolSlug = toolSlug.trim().ifEmpty { name.trim() },
+        description = description.trim(),
+        method = when (methodIdx) {
+            0 -> "GET"
+            2 -> "PUT"
+            else -> "POST"
+        },
+        urlTemplate = urlTemplate.trim(),
+        authHeaderName = authHeader.trim().ifEmpty { "Authorization" },
+        authSecretRef = initial?.authSecretRef,
+        extraHeadersJson = extraHeaders.trim().ifEmpty { "{}" },
+        parametersSchemaJson = paramsSchema.trim(),
+        riskLevel = when (riskIdx) {
+            2 -> RiskLevel.READ_ONLY
+            1 -> RiskLevel.SAFE_WRITE
+            else -> RiskLevel.CONFIRM_REQUIRED
+        },
+        enabled = initial?.enabled ?: true
+    )
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1186,35 +1222,66 @@ private fun HttpServiceEditDialog(
                     selectedIndex = riskIdx,
                     onSelect = { riskIdx = it }
                 )
+                OutlinedTextField(
+                    value = testArgsJson,
+                    onValueChange = { testArgsJson = it },
+                    label = { Text("测试参数 (JSON)") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(10.dp),
+                    colors = pluginFieldColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedButton(
+                    onClick = {
+                        testing = true
+                        testResult = null
+                        val draft = buildDraft()
+                        val secretArg = if (authSecret.isBlank() && initial != null) null else authSecret
+                        scope.launch {
+                            val parsedArgs = runCatching {
+                                Json.parseToJsonElement(testArgsJson.trim().ifEmpty { "{}" }).jsonObject
+                            }.getOrElse {
+                                testResult = "✕ 测试参数不是合法 JSON 对象"
+                                testing = false
+                                return@launch
+                            }
+                            val res = container.pluginManager.testHttpServiceDirect(
+                                service = draft,
+                                authSecretOverride = secretArg,
+                                sampleArgs = parsedArgs
+                            )
+                            val snippet = res.content.replace('\n', ' ').take(180)
+                            testResult = if (res.success) "✓ $snippet" else "✕ $snippet"
+                            testing = false
+                        }
+                    },
+                    enabled = !testing && urlTemplate.isNotBlank(),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, colors.border),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    if (testing) {
+                        CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp, color = colors.accent)
+                        Spacer(modifier = Modifier.width(6.dp))
+                    }
+                    Text("测试调用", color = colors.text)
+                }
+                testResult?.let { msg ->
+                    Text(
+                        text = msg,
+                        fontSize = 12.sp,
+                        color = if (msg.startsWith("✓")) colors.success else colors.danger,
+                        maxLines = 4,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
         },
         confirmButton = {
             Button(
                 onClick = {
-                    val svc = HttpServicePlugin(
-                        id = serviceId,
-                        name = name.trim(),
-                        toolSlug = toolSlug.trim().ifEmpty { name.trim() },
-                        description = description.trim(),
-                        method = when (methodIdx) {
-                            0 -> "GET"
-                            2 -> "PUT"
-                            else -> "POST"
-                        },
-                        urlTemplate = urlTemplate.trim(),
-                        authHeaderName = authHeader.trim().ifEmpty { "Authorization" },
-                        authSecretRef = initial?.authSecretRef,
-                        extraHeadersJson = extraHeaders.trim().ifEmpty { "{}" },
-                        parametersSchemaJson = paramsSchema.trim(),
-                        riskLevel = when (riskIdx) {
-                            2 -> RiskLevel.READ_ONLY
-                            1 -> RiskLevel.SAFE_WRITE
-                            else -> RiskLevel.CONFIRM_REQUIRED
-                        },
-                        enabled = initial?.enabled ?: true
-                    )
                     val secretArg = if (authSecret.isBlank() && initial != null) null else authSecret
-                    onSave(svc, secretArg)
+                    onSave(buildDraft(), secretArg)
                 },
                 enabled = name.isNotBlank() && urlTemplate.isNotBlank(),
                 shape = RoundedCornerShape(10.dp),

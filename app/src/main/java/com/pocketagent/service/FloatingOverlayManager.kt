@@ -32,6 +32,7 @@ import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -72,7 +73,9 @@ class FloatingOverlayManager(
     private var mascotParams: WindowManager.LayoutParams? = null
     private var isMascotAttached: Boolean = false
 
-    private var bubbleContainer: LinearLayout? = null
+    private var bubbleContainer: FrameLayout? = null
+    private var bubbleContentView: LinearLayout? = null
+    private var resizeHandleView: ResizeHandleView? = null
     private var bubbleDrawable: SpeechBubbleDrawable? = null
     private var bubbleParams: WindowManager.LayoutParams? = null
     private var isBubbleAttached: Boolean = false
@@ -81,7 +84,8 @@ class FloatingOverlayManager(
     private var headerLabelView: TextView? = null
     private var stopBtnView: TextView? = null
     private var statusView: TextView? = null
-    private var outputScrollView: ScrollView? = null
+    private var outputScrollView: MaxHeightScrollView? = null
+    private var flexSpacerView: View? = null
     private var outputTextView: TextView? = null
     private var inputEditView: EditText? = null
     private var voiceBtnView: TextView? = null
@@ -97,11 +101,18 @@ class FloatingOverlayManager(
 
     private var persistentMode: Boolean = false
     private var isAgentRunning: Boolean = false
+    private var isAppInForeground: Boolean = false
     private var isDocked: Boolean = false
     private var isListeningVoice: Boolean = false
+    private var pendingStatusText: String = "思考中…"
+    private var pendingOutputText: String = ""
+    private var pendingApproval: PendingApproval? = null
 
     private var savedMascotX: Int = -1
     private var savedMascotY: Int = -1
+    private var savedBubbleWidthDp: Int = 0
+    private var savedBubbleHeightDp: Int = 0
+    private var isResizingBubble: Boolean = false
 
     init {
         if (positionPrefs.contains(KEY_MASCOT_START_X)) {
@@ -110,10 +121,49 @@ class FloatingOverlayManager(
         if (positionPrefs.contains(KEY_MASCOT_START_Y)) {
             savedMascotY = positionPrefs.getInt(KEY_MASCOT_START_Y, -1)
         }
+        if (positionPrefs.contains(KEY_BUBBLE_WIDTH_DP)) {
+            savedBubbleWidthDp = positionPrefs.getInt(KEY_BUBBLE_WIDTH_DP, 0)
+        }
+        if (positionPrefs.contains(KEY_BUBBLE_HEIGHT_DP)) {
+            savedBubbleHeightDp = positionPrefs.getInt(KEY_BUBBLE_HEIGHT_DP, 0)
+        }
     }
 
     fun canDrawOverlays(): Boolean =
         Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
+
+    fun setAppInForeground(inForeground: Boolean) {
+        mainHandler.post {
+            if (isAppInForeground == inForeground) return@post
+            isAppInForeground = inForeground
+            if (inForeground) {
+                mascotView?.setSpeaking(false)
+                if (previewHideRunnable == null) {
+                    collapseBubble()
+                }
+                if (!persistentMode && previewHideRunnable == null) {
+                    hideInternal()
+                }
+            } else if (isAgentRunning && canDrawOverlays() && windowManager != null) {
+                val approval = pendingApproval
+                ensureViewsCreated(
+                    initialStatus = pendingStatusText,
+                    headerLabel = if (approval != null) "待你确认" else "正在执行"
+                )
+                ensureMascotAttached()
+                stopBtnView?.visibility = View.VISIBLE
+                applyStatusText(pendingStatusText)
+                applyOutputText(pendingOutputText, scrollToBottom = true)
+                if (approval != null) {
+                    applyApprovalUi(approval)
+                } else {
+                    clearApprovalUi()
+                }
+                mascotView?.setSpeaking(true)
+                expandBubble(undock = true)
+            }
+        }
+    }
 
     fun setPersistentMode(enabled: Boolean) {
         mainHandler.post {
@@ -135,16 +185,30 @@ class FloatingOverlayManager(
         mainHandler.post {
             cancelPreviewTimer()
             isAgentRunning = true
+            pendingStatusText = initialStatus
+            pendingOutputText = ""
+            pendingApproval = null
+            activeApprovalId = null
+            if (isAppInForeground) {
+                headerLabelView?.text = "正在执行"
+                headerLabelView?.setTextColor(Color.parseColor("#B8B3A8"))
+                (headerDotView?.background as? GradientDrawable)?.setColor(Color.parseColor("#D97757"))
+                approvalContainer?.visibility = View.GONE
+                bubbleDrawable?.setApprovalMode(false)
+                mascotView?.setApprovalAlert(false)
+                applyStatusText(initialStatus)
+                stopBtnView?.visibility = View.VISIBLE
+                applyOutputText("", scrollToBottom = false)
+                mascotView?.setSpeaking(false)
+                return@post
+            }
             if (!canDrawOverlays() || windowManager == null) return@post
             ensureViewsCreated(initialStatus, headerLabel = "正在执行")
             ensureMascotAttached()
-            headerLabelView?.text = "正在执行"
-            headerLabelView?.setTextColor(Color.parseColor("#B8B3A8"))
-            (headerDotView?.background as? GradientDrawable)?.setColor(Color.parseColor("#D97757"))
+            clearApprovalUi()
             applyStatusText(initialStatus)
             stopBtnView?.visibility = View.VISIBLE
-            outputTextView?.text = ""
-            outputScrollView?.visibility = View.GONE
+            applyOutputText("", scrollToBottom = false)
             mascotView?.setSpeaking(true)
             expandBubble(undock = true)
         }
@@ -152,22 +216,73 @@ class FloatingOverlayManager(
 
     fun updateOutput(text: String) {
         mainHandler.post {
-            val scroll = outputScrollView ?: return@post
-            val tv = outputTextView ?: return@post
-            if (text.isBlank()) {
-                tv.text = ""
-                scroll.visibility = View.GONE
-            } else {
-                scroll.visibility = View.VISIBLE
-                tv.text = text
+            pendingOutputText = text
+            applyOutputText(text, scrollToBottom = true)
+        }
+    }
+
+    private fun applyOutputText(text: String, scrollToBottom: Boolean) {
+        val scroll = outputScrollView ?: return
+        val tv = outputTextView ?: return
+        if (text.isBlank()) {
+            tv.text = ""
+            scroll.visibility = View.GONE
+        } else {
+            scroll.visibility = View.VISIBLE
+            tv.text = text
+            if (scrollToBottom) {
                 scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
             }
+        }
+        syncBubbleHeightLayout()
+    }
+
+    private fun syncBubbleHeightLayout() {
+        val scroll = outputScrollView ?: return
+        val spacer = flexSpacerView
+        val content = bubbleContentView
+        val customHeight = savedBubbleHeightDp > 0
+        val desiredContentH = if (customHeight) {
+            FrameLayout.LayoutParams.MATCH_PARENT
+        } else {
+            FrameLayout.LayoutParams.WRAP_CONTENT
+        }
+        val contentLp = content?.layoutParams as? FrameLayout.LayoutParams
+        if (content != null && (contentLp == null || contentLp.height != desiredContentH)) {
+            content.layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                desiredContentH
+            )
+        }
+        if (customHeight) {
+            scroll.maxHeightPx = Int.MAX_VALUE
+            val lp = scroll.layoutParams as? LinearLayout.LayoutParams
+            if (lp == null || lp.height != 0 || lp.weight != 1f) {
+                scroll.layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    0,
+                    1f
+                ).apply { topMargin = dp(6) }
+            }
+            spacer?.visibility = if (scroll.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+        } else {
+            scroll.maxHeightPx = dp(168)
+            val lp = scroll.layoutParams as? LinearLayout.LayoutParams
+            if (lp == null || lp.height != LinearLayout.LayoutParams.WRAP_CONTENT || lp.weight != 0f) {
+                scroll.layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(6) }
+            }
+            spacer?.visibility = View.GONE
         }
     }
 
     fun onAgentRunFinished(summaryStatus: String = "已完成") {
         mainHandler.post {
             isAgentRunning = false
+            pendingStatusText = summaryStatus
+            pendingApproval = null
             mascotView?.setSpeaking(false)
             stopBtnView?.visibility = View.GONE
             if (persistentMode || isBubbleAttached) {
@@ -189,11 +304,12 @@ class FloatingOverlayManager(
 
     fun updateStatus(status: String) {
         mainHandler.post {
+            pendingStatusText = status
             if (activeApprovalId == null && isAgentRunning) {
                 headerLabelView?.text = "正在执行"
             }
             applyStatusText(status)
-            if (isAgentRunning) {
+            if (isAgentRunning && !isAppInForeground) {
                 mascotView?.setSpeaking(true)
             }
         }
@@ -201,31 +317,43 @@ class FloatingOverlayManager(
 
     fun showApproval(approval: PendingApproval) {
         mainHandler.post {
+            pendingApproval = approval
+            activeApprovalId = approval.approvalId
+            if (isAppInForeground) return@post
             if (!canDrawOverlays() || windowManager == null) return@post
             ensureViewsCreated("等待你的确认…", headerLabel = "待你确认")
             ensureMascotAttached()
-            activeApprovalId = approval.approvalId
-            headerLabelView?.text = "待你确认"
-            headerLabelView?.setTextColor(Color.parseColor("#FCD34D"))
-            (headerDotView?.background as? GradientDrawable)?.setColor(Color.parseColor("#F59E0B"))
-            bubbleDrawable?.setApprovalMode(true)
-            mascotView?.setApprovalAlert(true)
-            approvalTitleView?.text = "⚠ ${approval.title}"
-            approvalSummaryView?.text = approval.summary
-            approvalContainer?.visibility = View.VISIBLE
+            applyApprovalUi(approval)
             expandBubble(undock = true)
         }
     }
 
+    private fun applyApprovalUi(approval: PendingApproval) {
+        activeApprovalId = approval.approvalId
+        headerLabelView?.text = "待你确认"
+        headerLabelView?.setTextColor(Color.parseColor("#FCD34D"))
+        (headerDotView?.background as? GradientDrawable)?.setColor(Color.parseColor("#F59E0B"))
+        bubbleDrawable?.setApprovalMode(true)
+        mascotView?.setApprovalAlert(true)
+        approvalTitleView?.text = "⚠ ${approval.title}"
+        approvalSummaryView?.text = approval.summary
+        approvalContainer?.visibility = View.VISIBLE
+    }
+
+    private fun clearApprovalUi() {
+        activeApprovalId = null
+        approvalContainer?.visibility = View.GONE
+        headerLabelView?.text = if (isAgentRunning) "正在执行" else "PocketAgent"
+        headerLabelView?.setTextColor(Color.parseColor("#B8B3A8"))
+        (headerDotView?.background as? GradientDrawable)?.setColor(Color.parseColor("#D97757"))
+        bubbleDrawable?.setApprovalMode(false)
+        mascotView?.setApprovalAlert(false)
+    }
+
     fun clearApproval() {
         mainHandler.post {
-            activeApprovalId = null
-            approvalContainer?.visibility = View.GONE
-            headerLabelView?.text = if (isAgentRunning) "正在执行" else "PocketAgent"
-            headerLabelView?.setTextColor(Color.parseColor("#B8B3A8"))
-            (headerDotView?.background as? GradientDrawable)?.setColor(Color.parseColor("#D97757"))
-            bubbleDrawable?.setApprovalMode(false)
-            mascotView?.setApprovalAlert(false)
+            pendingApproval = null
+            clearApprovalUi()
         }
     }
 
@@ -244,11 +372,14 @@ class FloatingOverlayManager(
             mascotView?.setSpeaking(true)
             expandBubble(undock = true)
             val runnable = Runnable {
+                previewHideRunnable = null
                 if (persistentMode || isAgentRunning) {
-                    mascotView?.setSpeaking(isAgentRunning)
+                    mascotView?.setSpeaking(isAgentRunning && !isAppInForeground)
                     if (!isAgentRunning) {
                         outputTextView?.text = ""
                         outputScrollView?.visibility = View.GONE
+                        collapseBubble()
+                    } else if (isAppInForeground) {
                         collapseBubble()
                     }
                 } else {
@@ -264,6 +395,8 @@ class FloatingOverlayManager(
         mainHandler.post {
             cancelPreviewTimer()
             isAgentRunning = false
+            pendingOutputText = ""
+            pendingApproval = null
             hideInternal()
         }
     }
@@ -311,6 +444,32 @@ class FloatingOverlayManager(
             .putInt(KEY_MASCOT_START_X, x)
             .putInt(KEY_MASCOT_START_Y, y)
             .apply()
+    }
+
+    private fun saveBubbleSize(widthDp: Int, heightDp: Int) {
+        savedBubbleWidthDp = widthDp
+        savedBubbleHeightDp = heightDp
+        positionPrefs.edit()
+            .putInt(KEY_BUBBLE_WIDTH_DP, widthDp)
+            .putInt(KEY_BUBBLE_HEIGHT_DP, heightDp)
+            .apply()
+    }
+
+    private fun resolveBubbleWidthPx(m: ScreenMetrics): Int {
+        val desiredDp = savedBubbleWidthDp.takeIf { it > 0 } ?: BUBBLE_WIDTH_DP
+        val minW = dp(MIN_BUBBLE_WIDTH_DP)
+        val maxW = minOf(
+            dp(MAX_BUBBLE_WIDTH_DP),
+            (m.screenW - m.safeLeft - m.safeRight).coerceAtLeast(minW)
+        )
+        return dp(desiredDp).coerceIn(minW, maxW)
+    }
+
+    private fun resolveBubbleHeightPx(m: ScreenMetrics): Int {
+        if (savedBubbleHeightDp <= 0) return WindowManager.LayoutParams.WRAP_CONTENT
+        val minH = dp(MIN_BUBBLE_HEIGHT_DP)
+        val maxH = (m.screenH - m.safeTop - m.safeBottom).coerceAtLeast(minH)
+        return dp(savedBubbleHeightDp).coerceIn(minH, maxH)
     }
 
     private fun resolveInitialMascotPosition(m: ScreenMetrics, mascotSize: Int): Pair<Int, Int> {
@@ -369,17 +528,26 @@ class FloatingOverlayManager(
         val bLp = bubbleParams ?: return null
         val m = readScreenMetrics()
         val mascotSize = dp(MASCOT_SIZE_DP)
-        val bubbleW = dp(BUBBLE_WIDTH_DP)
+        val bubbleW = resolveBubbleWidthPx(m)
+        val targetH = resolveBubbleHeightPx(m)
         val gapW = dp(BUBBLE_GAP_DP)
         val maxBubbleH = (m.screenH - m.safeTop - m.safeBottom).coerceAtLeast(dp(120))
 
-        // Total horizontal padding is identical for both tail sides (12dp + 20dp), so height measurement
-        // stays accurate even if tail direction flips.
-        bubble.measure(
-            View.MeasureSpec.makeMeasureSpec(bubbleW, View.MeasureSpec.EXACTLY),
-            View.MeasureSpec.makeMeasureSpec(maxBubbleH, View.MeasureSpec.AT_MOST)
-        )
-        val bubbleH = bubble.measuredHeight.coerceIn(mascotSize, maxBubbleH)
+        val bubbleH = if (targetH > 0) {
+            bubble.measure(
+                View.MeasureSpec.makeMeasureSpec(bubbleW, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(targetH, View.MeasureSpec.EXACTLY)
+            )
+            targetH
+        } else {
+            // Total horizontal padding is identical for both tail sides (12dp + 20dp), so height measurement
+            // stays accurate even if tail direction flips.
+            bubble.measure(
+                View.MeasureSpec.makeMeasureSpec(bubbleW, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(maxBubbleH, View.MeasureSpec.AT_MOST)
+            )
+            bubble.measuredHeight.coerceIn(mascotSize, maxBubbleH)
+        }
         return OverlayPositionCalculator.computeBubblePlacement(
             mascotX = mLp.x,
             mascotY = mLp.y,
@@ -398,14 +566,21 @@ class FloatingOverlayManager(
     }
 
     private fun applyBubbleTailAppearance(placement: BubblePlacement) {
-        val bubble = bubbleContainer ?: return
+        val content = bubbleContentView ?: return
         val drawable = bubbleDrawable ?: return
         drawable.setTailSide(placement.tailOnRight)
         drawable.setTailCenterY(placement.tailCenterYInBubble)
         val leftPad = if (placement.tailOnRight) dp(12) else dp(20)
         val rightPad = if (placement.tailOnRight) dp(20) else dp(12)
-        if (bubble.paddingLeft != leftPad || bubble.paddingRight != rightPad) {
-            bubble.setPadding(leftPad, dp(9), rightPad, dp(9))
+        if (content.paddingLeft != leftPad || content.paddingRight != rightPad) {
+            content.setPadding(leftPad, dp(9), rightPad, dp(10))
+        }
+        val handle = resizeHandleView
+        val hLp = handle?.layoutParams as? FrameLayout.LayoutParams
+        val desiredLeftMargin = if (placement.tailOnRight) 0 else dp(8)
+        if (handle != null && hLp != null && hLp.leftMargin != desiredLeftMargin) {
+            hLp.leftMargin = desiredLeftMargin
+            handle.layoutParams = hLp
         }
     }
 
@@ -428,6 +603,10 @@ class FloatingOverlayManager(
         }
 
         if (!isBubbleAttached) {
+            val m = readScreenMetrics()
+            bLp.width = resolveBubbleWidthPx(m)
+            bLp.height = resolveBubbleHeightPx(m)
+            syncBubbleHeightLayout()
             val placement = computeBubblePlacementForCurrentState(keepCurrentTop = false) ?: return
             applyBubbleTailAppearance(placement)
             bLp.x = placement.windowX
@@ -446,11 +625,16 @@ class FloatingOverlayManager(
         val bubble = bubbleContainer ?: return
         val bLp = bubbleParams ?: return
         if (!isBubbleAttached) return
+        val m = readScreenMetrics()
+        val targetW = resolveBubbleWidthPx(m)
+        val targetH = resolveBubbleHeightPx(m)
         val placement = computeBubblePlacementForCurrentState(keepCurrentTop = keepCurrentTop) ?: return
         applyBubbleTailAppearance(placement)
-        if (bLp.x != placement.windowX || bLp.y != placement.windowY) {
+        if (bLp.x != placement.windowX || bLp.y != placement.windowY || bLp.width != targetW || bLp.height != targetH) {
             bLp.x = placement.windowX
             bLp.y = placement.windowY
+            bLp.width = targetW
+            bLp.height = targetH
             runCatching { windowManager?.updateViewLayout(bubble, bLp) }
         }
     }
@@ -744,6 +928,8 @@ class FloatingOverlayManager(
         mascotView = null
         mascotParams = null
         bubbleContainer = null
+        bubbleContentView = null
+        resizeHandleView = null
         bubbleDrawable = null
         bubbleParams = null
         headerDotView = null
@@ -751,6 +937,7 @@ class FloatingOverlayManager(
         stopBtnView = null
         statusView = null
         outputScrollView = null
+        flexSpacerView = null
         outputTextView = null
         inputEditView = null
         voiceBtnView = null
@@ -760,11 +947,12 @@ class FloatingOverlayManager(
         approvalSummaryView = null
         activeApprovalId = null
         isDocked = false
+        isResizingBubble = false
     }
 
     private class MaxHeightScrollView(
         context: Context,
-        private val maxHeightPx: Int
+        var maxHeightPx: Int
     ) : ScrollView(context) {
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
             val constrained = MeasureSpec.makeMeasureSpec(maxHeightPx, MeasureSpec.AT_MOST)
@@ -781,11 +969,23 @@ class FloatingOverlayManager(
         val bubbleW = dp(BUBBLE_WIDTH_DP)
 
         val bubbleBg = SpeechBubbleDrawable(density)
-        val bubble = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
+        val bubble = FrameLayout(context).apply {
             background = bubbleBg
             elevation = dp(6).toFloat()
-            setPadding(dp(12), dp(9), dp(20), dp(9))
+            clipChildren = false
+            clipToPadding = false
+        }
+        val bubbleContent = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(9), dp(20), dp(10))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                if (savedBubbleHeightDp > 0) {
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                } else {
+                    FrameLayout.LayoutParams.WRAP_CONTENT
+                }
+            )
         }
 
         val headerRow = LinearLayout(context).apply {
@@ -829,6 +1029,12 @@ class FloatingOverlayManager(
                 cornerRadius = dp(10).toFloat()
                 setStroke(dp(1), Color.parseColor("#CCEF4444"))
             }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginEnd = dp(5)
+            }
             setOnClickListener {
                 onEmergencyStop()
                 isAgentRunning = false
@@ -837,10 +1043,37 @@ class FloatingOverlayManager(
             }
         }
 
+        val openAppBtn = TextView(context).apply {
+            text = "返回"
+            contentDescription = "返回应用"
+            setTextColor(Color.parseColor("#E5E0D6"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(8), dp(2), dp(8), dp(2))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#FF32312C"))
+                cornerRadius = dp(10).toFloat()
+                setStroke(dp(1), Color.parseColor("#33FFFFFF"))
+            }
+            setOnClickListener {
+                collapseBubble()
+                val intent = Intent().apply {
+                    setClassName(context.packageName, "com.pocketagent.MainActivity")
+                    addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                            Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                    )
+                }
+                runCatching { context.startActivity(intent) }
+            }
+        }
+
         headerRow.addView(dot)
         headerRow.addView(headerTv)
         headerRow.addView(stopBtn)
-        bubble.addView(headerRow)
+        headerRow.addView(openAppBtn)
+        bubbleContent.addView(headerRow)
 
         val status = TextView(context).apply {
             text = initialStatus
@@ -856,7 +1089,7 @@ class FloatingOverlayManager(
                 topMargin = dp(4)
             }
         }
-        bubble.addView(status)
+        bubbleContent.addView(status)
 
         val outputScroll = MaxHeightScrollView(context, dp(168)).apply {
             visibility = View.GONE
@@ -885,7 +1118,17 @@ class FloatingOverlayManager(
             )
         }
         outputScroll.addView(outputTv)
-        bubble.addView(outputScroll)
+        bubbleContent.addView(outputScroll)
+
+        val flexSpacer = View(context).apply {
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        }
+        bubbleContent.addView(flexSpacer)
 
         val aprContainer = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -971,7 +1214,7 @@ class FloatingOverlayManager(
         aprContainer.addView(aprTitle)
         aprContainer.addView(aprSummary)
         aprContainer.addView(btnRow)
-        bubble.addView(aprContainer)
+        bubbleContent.addView(aprContainer)
 
         val inputRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -991,7 +1234,7 @@ class FloatingOverlayManager(
             maxLines = 3
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
             imeOptions = EditorInfo.IME_ACTION_SEND
-            setPadding(dp(10), dp(6), dp(10), dp(6))
+            setPadding(dp(12), dp(6), dp(10), dp(6))
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#FF2B2A26"))
                 cornerRadius = dp(12).toFloat()
@@ -1052,7 +1295,19 @@ class FloatingOverlayManager(
         inputRow.addView(inputEdit)
         inputRow.addView(voiceBtn)
         inputRow.addView(sendBtn)
-        bubble.addView(inputRow)
+        bubbleContent.addView(inputRow)
+        bubble.addView(bubbleContent)
+
+        val resizeHandle = ResizeHandleView(context).apply {
+            contentDescription = "拖动调整对话框大小"
+            elevation = dp(8).toFloat()
+            layoutParams = FrameLayout.LayoutParams(
+                dp(22),
+                dp(22),
+                Gravity.BOTTOM or Gravity.START
+            )
+        }
+        bubble.addView(resizeHandle)
 
         val mascot = PixelMascotAvatarView(context)
 
@@ -1235,10 +1490,84 @@ class FloatingOverlayManager(
             }
         })
 
+        resizeHandle.setOnTouchListener(object : View.OnTouchListener {
+            var startX = 0
+            var startY = 0
+            var startW = 0
+            var startH = 0
+            var touchStartX = 0f
+            var touchStartY = 0f
+
+            override fun onTouch(v: View?, event: MotionEvent): Boolean {
+                val m = readScreenMetrics()
+                when (event.action) {
+                    MotionEvent.ACTION_DOWN -> {
+                        v?.parent?.requestDisallowInterceptTouchEvent(true)
+                        isResizingBubble = true
+                        resizeHandle.setDragging(true)
+                        startX = bLp.x
+                        startY = bLp.y
+                        startW = bubble.width.takeIf { it > 0 } ?: bLp.width
+                        startH = bubble.height.takeIf { it > 0 } ?: dp(MIN_BUBBLE_HEIGHT_DP)
+                        touchStartX = event.rawX
+                        touchStartY = event.rawY
+                        return true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = (event.rawX - touchStartX).toInt()
+                        val dy = (event.rawY - touchStartY).toInt()
+                        val minW = dp(MIN_BUBBLE_WIDTH_DP)
+                        val maxW = dp(MAX_BUBBLE_WIDTH_DP)
+                        val minH = dp(MIN_BUBBLE_HEIGHT_DP)
+                        val maxH = (m.screenH - m.safeTop - m.safeBottom).coerceAtLeast(dp(180))
+                        val resized = OverlayPositionCalculator.computeResizedBubbleFromBottomLeft(
+                            startX = startX,
+                            startY = startY,
+                            startW = startW,
+                            startH = startH,
+                            dx = dx,
+                            dy = dy,
+                            minW = minW,
+                            maxW = maxW,
+                            minH = minH,
+                            maxH = maxH,
+                            screenW = m.screenW,
+                            screenH = m.screenH,
+                            safeLeft = m.safeLeft,
+                            safeTop = m.safeTop,
+                            safeRight = m.safeRight,
+                            safeBottom = m.safeBottom
+                        )
+                        bLp.x = resized.windowX
+                        bLp.y = resized.windowY
+                        bLp.width = resized.width
+                        bLp.height = resized.height
+                        savedBubbleWidthDp = (resized.width / density).toInt()
+                        savedBubbleHeightDp = (resized.height / density).toInt()
+                        syncBubbleHeightLayout()
+                        bubbleBg.setTailCenterY((mLp.y + dp(MASCOT_SIZE_DP) / 2 - bLp.y).toFloat())
+                        if (isBubbleAttached) {
+                            runCatching { windowManager?.updateViewLayout(bubble, bLp) }
+                        }
+                        return true
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        isResizingBubble = false
+                        resizeHandle.setDragging(false)
+                        if (savedBubbleWidthDp > 0 && savedBubbleHeightDp > 0) {
+                            saveBubbleSize(savedBubbleWidthDp, savedBubbleHeightDp)
+                        }
+                        return true
+                    }
+                    else -> return false
+                }
+            }
+        })
+
         bubble.addOnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
-            if (isBubbleAttached && (bottom - top) != (oldBottom - oldTop)) {
+            if (!isResizingBubble && isBubbleAttached && (bottom - top) != (oldBottom - oldTop)) {
                 bubble.post {
-                    if (isBubbleAttached) {
+                    if (!isResizingBubble && isBubbleAttached) {
                         repositionBubble(keepCurrentTop = true)
                     }
                 }
@@ -1248,6 +1577,8 @@ class FloatingOverlayManager(
         mascotView = mascot
         mascotParams = mLp
         bubbleContainer = bubble
+        bubbleContentView = bubbleContent
+        resizeHandleView = resizeHandle
         bubbleDrawable = bubbleBg
         bubbleParams = bLp
         headerDotView = dot
@@ -1255,6 +1586,7 @@ class FloatingOverlayManager(
         stopBtnView = stopBtn
         statusView = status
         outputScrollView = outputScroll
+        flexSpacerView = flexSpacer
         outputTextView = outputTv
         inputEditView = inputEdit
         voiceBtnView = voiceBtn
@@ -1263,14 +1595,20 @@ class FloatingOverlayManager(
         approvalTitleView = aprTitle
         approvalSummaryView = aprSummary
         isDocked = false
+        syncBubbleHeightLayout()
     }
 
     companion object {
         private const val PREFS_NAME = "pocket_agent_overlay_pos"
         private const val KEY_MASCOT_START_X = "mascot_start_x"
         private const val KEY_MASCOT_START_Y = "mascot_start_y"
+        private const val KEY_BUBBLE_WIDTH_DP = "bubble_width_dp"
+        private const val KEY_BUBBLE_HEIGHT_DP = "bubble_height_dp"
         private const val MASCOT_SIZE_DP = 56
         private const val BUBBLE_WIDTH_DP = 256
+        private const val MIN_BUBBLE_WIDTH_DP = 210
+        private const val MAX_BUBBLE_WIDTH_DP = 380
+        private const val MIN_BUBBLE_HEIGHT_DP = 140
         private const val BUBBLE_GAP_DP = 4
     }
 }

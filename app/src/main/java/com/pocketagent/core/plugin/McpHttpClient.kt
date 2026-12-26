@@ -7,6 +7,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -132,7 +133,7 @@ class McpHttpClient(
             .build()
 
         val initHttpStatus = httpClient.newCall(initReq).execute().use { resp ->
-            if (resp.code == 404 || resp.code == 405) {
+            if (resp.code == 404 || resp.code == 405 || resp.code == 406) {
                 return@use resp.code
             }
             if (!resp.isSuccessful) {
@@ -146,7 +147,7 @@ class McpHttpClient(
             resp.code
         }
 
-        if (initHttpStatus == 404 || initHttpStatus == 405) {
+        if (initHttpStatus == 404 || initHttpStatus == 405 || initHttpStatus == 406) {
             return executeLegacySseSession(url, headers, method, params)
         }
 
@@ -216,10 +217,15 @@ class McpHttpClient(
             override fun onEvent(eventSource: EventSource, id: String?, type: String?, data: String) {
                 val payload = data.trim()
                 if (payload.isEmpty()) return
-                if (type == "endpoint") {
+                if (type?.trim()?.equals("endpoint", ignoreCase = true) == true) {
+                    val cleanedPayload = if (payload.length >= 2 && payload.startsWith("\"") && payload.endsWith("\"")) {
+                        payload.substring(1, payload.lastIndex).trim()
+                    } else {
+                        payload
+                    }
                     val resolved = runCatching {
-                        URI(sseUrl).resolve(payload).toString()
-                    }.getOrDefault(payload)
+                        URI(sseUrl).resolve(cleanedPayload).toString()
+                    }.getOrDefault(cleanedPayload)
                     postUrlDeferred.complete(resolved)
                     return
                 }
@@ -412,7 +418,7 @@ class McpHttpClient(
         if (server.extraHeadersJson.isNotBlank()) {
             val extraObj = runCatching { json.parseToJsonElement(server.extraHeadersJson).jsonObject }.getOrNull()
             extraObj?.forEach { (k, v) ->
-                val value = v.jsonPrimitive.contentOrNull
+                val value = (v as? JsonPrimitive)?.contentOrNull
                 if (k.isNotBlank() && !value.isNullOrBlank()) {
                     headers[k.trim()] = value.trim()
                 }

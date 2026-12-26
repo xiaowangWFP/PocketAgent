@@ -395,3 +395,73 @@ class PixelMascotAvatarView(context: Context) : View(context) {
         canvas.drawCircle(dotCx, dotCy, dotRadius * dotPulse, dotPaint)
     }
 }
+
+/**
+ * Compact circular resize badge displaying a combined `↙↗` double-headed diagonal arrow,
+ * anchored directly on the bottom-left border corner of the floating chat bubble.
+ */
+class ResizeHandleView(context: Context) : View(context) {
+
+    private val density = context.resources.displayMetrics.density
+    private var dragging = false
+
+    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.parseColor("#FF21201D")
+    }
+    private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.2f * density
+        color = Color.parseColor("#B8D97757")
+    }
+    private val arrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.5f * density
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        color = Color.parseColor("#E5E0D6")
+    }
+    private val arrowPath = Path()
+
+    fun setDragging(active: Boolean) {
+        if (dragging == active) return
+        dragging = active
+        arrowPaint.color = if (active) Color.WHITE else Color.parseColor("#E5E0D6")
+        borderPaint.color = if (active) Color.parseColor("#FFE89A7E") else Color.parseColor("#B8D97757")
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val cx = width / 2f
+        val cy = height / 2f
+        val halfStroke = borderPaint.strokeWidth / 2f
+        val radius = (minOf(width, height) / 2f - halfStroke).coerceAtLeast(1f)
+
+        canvas.drawCircle(cx, cy, radius, bgPaint)
+        canvas.drawCircle(cx, cy, radius, borderPaint)
+
+        // Combined ↙↗ diagonal double-headed arrow.
+        val d = radius * 0.46f
+        val head = radius * 0.42f
+        val blX = cx - d
+        val blY = cy + d
+        val trX = cx + d
+        val trY = cy - d
+
+        arrowPath.reset()
+        // Main shaft
+        arrowPath.moveTo(blX, blY)
+        arrowPath.lineTo(trX, trY)
+        // Bottom-left ↙ chevron wings
+        arrowPath.moveTo(blX, blY - head)
+        arrowPath.lineTo(blX, blY)
+        arrowPath.lineTo(blX + head, blY)
+        // Top-right ↗ chevron wings
+        arrowPath.moveTo(trX - head, trY)
+        arrowPath.lineTo(trX, trY)
+        arrowPath.lineTo(trX, trY + head)
+
+        canvas.drawPath(arrowPath, arrowPaint)
+    }
+}

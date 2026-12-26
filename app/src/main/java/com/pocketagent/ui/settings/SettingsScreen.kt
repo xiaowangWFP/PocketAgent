@@ -414,7 +414,6 @@ fun SettingsScreen(
                     SettingsRow(
                         icon = AppIcons.Sliders,
                         label = "模型配置管理",
-                        subtitle = "API Key · Ollama · 端侧权重",
                         onClick = { expandProfiles = !expandProfiles },
                         trailing = { ChevronTrailing(expanded = expandProfiles) }
                     )
@@ -504,8 +503,8 @@ fun SettingsScreen(
 
                     // 端侧离线小模型（LiteRT-LM）
                     val localSub = when (val dl = localDownloadState) {
-                        is LocalDownloadState.Downloading -> "正在下载 ${dl.fileName}"
-                        else -> "已安装 ${installedLocalModels.size} 个权重 · 魔搭 / HF"
+                        is LocalDownloadState.Downloading -> "下载中 ${dl.fileName}"
+                        else -> "已安装 ${installedLocalModels.size} 个"
                     }
                     SettingsRow(
                         icon = AppIcons.FolderDownload,
@@ -561,16 +560,13 @@ fun SettingsScreen(
                                 }
                             }
 
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    text = "按 litert-lm 标签检索并交给系统下载服务断点续传，自动扫描 Download 目录。",
-                                    fontSize = 11.sp,
-                                    color = colors.text3,
-                                    modifier = Modifier.weight(1f)
-                                )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End
+                            ) {
                                 TextButton(onClick = {
                                     container.localModelManager.syncActiveSystemDownloads()
-                                    statusMessage = "已重新扫描 Download 与 App 模型目录。"
+                                    statusMessage = "已刷新本地模型。"
                                 }) { Text("刷新", fontSize = 12.sp, color = colors.accentStrong) }
                             }
 
@@ -673,7 +669,7 @@ fun SettingsScreen(
                                 }
                             } else {
                                 Text(
-                                    text = "暂未检测到本地 .litertlm 权重，可搜索下载或放入手机 Download 目录后点刷新。",
+                                    text = "暂无本地 .litertlm 模型",
                                     fontSize = 11.5.sp,
                                     color = colors.text3
                                 )
@@ -706,7 +702,6 @@ fun SettingsScreen(
                     SettingsRow(
                         icon = AppIcons.Retry,
                         label = "单轮最大思考步数",
-                        subtitle = "不设硬上限，保留 3 次重复调用熔断",
                         onClick = { expandMaxSteps = !expandMaxSteps },
                         trailing = {
                             Row(
@@ -726,12 +721,6 @@ fun SettingsScreen(
                                 .padding(horizontal = 13.dp, vertical = 10.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Text(
-                                text = "• 日常问答/查文件：建议 10 步\n• 跨 App 多步操作：建议 20~30 步\n• 复杂批量任务：建议 50+ 步（步数越高消耗 Token 风险越大）",
-                                fontSize = 11.5.sp,
-                                lineHeight = 17.sp,
-                                color = colors.text2
-                            )
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -774,9 +763,9 @@ fun SettingsScreen(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 listOf(
-                                    10 to "10 步（推荐·日常）",
-                                    20 to "20 步（推荐·跨App）",
-                                    50 to "50 步（复杂任务）",
+                                    10 to "10 步",
+                                    20 to "20 步",
+                                    50 to "50 步",
                                     100 to "100 步"
                                 ).forEach { (value, label) ->
                                     AssistChip(
@@ -806,7 +795,6 @@ fun SettingsScreen(
                     SettingsRow(
                         icon = AppIcons.Document,
                         label = "系统提示词",
-                        subtitle = "可自定义或彻底清空默认词",
                         onClick = { expandSystemPrompt = !expandSystemPrompt },
                         trailing = {
                             Row(
@@ -847,8 +835,7 @@ fun SettingsScreen(
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text("启用内置默认系统提示词", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = colors.text)
-                                    Text("关闭后仅发下方自定义内容（留空则 0 system Token）。", fontSize = 11.sp, color = colors.text3)
+                                    Text("启用默认系统提示词", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = colors.text)
                                 }
                                 PocketSwitch(
                                     checked = settings.useDefaultSystemPrompt,
@@ -974,11 +961,10 @@ fun SettingsScreen(
                 val enabledTaskCount = scheduledTasks.count { it.enabled }
                 val currentMode = ExecutionMode.fromKey(settings.executionMode)
                 SettingsGroup(title = "权限与工具") {
-                    // 执行权限档位（与底部输入框盾牌同步）
+                    // 执行权限
                     SettingsRow(
                         icon = AppIcons.Shield,
-                        label = "执行权限档位",
-                        subtitle = currentMode.description,
+                        label = "执行权限",
                         accentIcon = currentMode != ExecutionMode.CHAT_READ_ONLY,
                         onClick = { expandExecutionMode = !expandExecutionMode },
                         trailing = {
@@ -1052,22 +1038,18 @@ fun SettingsScreen(
                                     }
                                 }
                             }
-                            Text(
-                                text = "沙箱目录：${container.pathValidator.sandboxRootCanonical}",
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 10.5.sp,
-                                color = colors.text3
-                            )
                         }
                     }
 
                     RowDivider()
 
-                    // 外接插件（Skills / MCP / HTTP）
+                    // 外接插件
                     SettingsRow(
                         icon = AppIcons.Wrench,
-                        label = "外接插件（Skill · MCP · HTTP）",
-                        subtitle = "已启用 $enabledSkillCount Skill · $enabledMcpToolsCount MCP工具 · $enabledHttpCount HTTP",
+                        label = "外接插件",
+                        subtitle = if (enabledSkillCount + enabledMcpToolsCount + enabledHttpCount > 0) {
+                            "$enabledSkillCount Skill · $enabledMcpToolsCount MCP · $enabledHttpCount HTTP"
+                        } else null,
                         accentIcon = true,
                         onClick = onOpenPlugins,
                         trailing = { ChevronTrailing(expanded = false) }
@@ -1075,11 +1057,11 @@ fun SettingsScreen(
 
                     RowDivider()
 
-                    // 定时任务与自动化
+                    // 定时任务
                     SettingsRow(
                         icon = AppIcons.AlarmClock,
-                        label = "定时任务与自动化",
-                        subtitle = if (scheduledTasks.isEmpty()) "尚未创建后台定时任务" else "已启用 $enabledTaskCount / ${scheduledTasks.size} 个任务",
+                        label = "定时任务",
+                        subtitle = if (scheduledTasks.isEmpty()) null else "已启用 $enabledTaskCount / ${scheduledTasks.size}",
                         accentIcon = true,
                         onClick = onOpenAutomations,
                         trailing = { ChevronTrailing(expanded = false) }
@@ -1112,11 +1094,11 @@ fun SettingsScreen(
 
                     RowDivider()
 
-                    // 无障碍手机操控（Phone Use）
+                    // 无障碍手机操控
                     SettingsRow(
                         icon = AppIcons.Phone,
                         label = "无障碍手机操控",
-                        subtitle = if (a11yConnected) "无障碍已连接 · 点击展开保护列表" else "无障碍未开启 · 点击展开设置",
+                        subtitle = if (a11yConnected) "已连接" else "未开启",
                         onClick = { expandPhoneUseDetails = !expandPhoneUseDetails },
                         trailing = {
                             PocketSwitch(
@@ -1149,7 +1131,7 @@ fun SettingsScreen(
                                 }
                             }
                             Text(
-                                text = "敏感 App 保护列表（已内置支付宝/银行/安装器与密码框硬拦截）：",
+                                text = "受保护应用",
                                 fontSize = 11.sp,
                                 color = colors.text3
                             )
@@ -1214,11 +1196,10 @@ fun SettingsScreen(
 
                     RowDivider()
 
-                    // 通讯录读写权限
+                    // 通讯录
                     SettingsRow(
                         icon = AppIcons.Phone,
-                        label = "通讯录读写权限",
-                        subtitle = "检索号码邮箱与静默新建联系人",
+                        label = "通讯录",
                         trailing = {
                             if (hasContactsAccess) {
                                 StatusPillOk("已开启")
@@ -1237,11 +1218,10 @@ fun SettingsScreen(
 
                     RowDivider()
 
-                    // 修改系统设置（亮度 / 息屏时间）
+                    // 修改系统设置
                     SettingsRow(
                         icon = AppIcons.Sliders,
-                        label = "修改系统设置（亮度 / 息屏）",
-                        subtitle = "供 device_control 直调屏幕亮度与息屏时间",
+                        label = "修改系统设置",
                         trailing = {
                             if (canWriteSettings) {
                                 StatusPillOk("已开启")
@@ -1262,11 +1242,10 @@ fun SettingsScreen(
 
                     RowDivider()
 
-                    // 勿扰模式权限
+                    // 勿扰模式
                     SettingsRow(
                         icon = AppIcons.Volume,
-                        label = "勿扰模式权限",
-                        subtitle = "供 device_control 切换静音与勿扰模式",
+                        label = "勿扰模式",
                         trailing = {
                             if (hasDndAccess) {
                                 StatusPillOk("已开启")
@@ -1282,11 +1261,10 @@ fun SettingsScreen(
 
                     RowDivider()
 
-                    // 后台保活（忽略电池优化）
+                    // 后台保活
                     SettingsRow(
                         icon = AppIcons.AlarmClock,
-                        label = "后台保活（忽略电池优化）",
-                        subtitle = "保障后台定时任务准点执行",
+                        label = "后台保活",
                         trailing = {
                             if (ignoringBattery) {
                                 StatusPillOk("已开启")
@@ -1312,11 +1290,10 @@ fun SettingsScreen(
 
                     RowDivider()
 
-                    // 定位权限（按需提示词解锁）
+                    // 位置信息
                     SettingsRow(
                         icon = AppIcons.Globe,
-                        label = "定位权限（按需提示词解锁）",
-                        subtitle = "默认被隐私护盾屏蔽，4 档提及定位时才可读",
+                        label = "位置信息",
                         trailing = {
                             if (hasLocationAccess) {
                                 StatusPillOk("已开启")
@@ -1335,11 +1312,10 @@ fun SettingsScreen(
 
                     RowDivider()
 
-                    // 直接拨号权限（可选）
+                    // 直接拨号
                     SettingsRow(
                         icon = AppIcons.Phone,
-                        label = "直接拨号权限（可选）",
-                        subtitle = "未授权时默认仅预填拨号盘",
+                        label = "直接拨号",
                         trailing = {
                             if (hasCallPhoneAccess) {
                                 StatusPillOk("已开启")
@@ -1353,11 +1329,10 @@ fun SettingsScreen(
 
                     RowDivider()
 
-                    // 通知摘要权限
+                    // 通知读取
                     SettingsRow(
                         icon = AppIcons.Info,
-                        label = "通知摘要权限",
-                        subtitle = "纯端侧缓存 48h 通知，供整理快递/账单/会议",
+                        label = "通知读取",
                         trailing = {
                             if (hasNotifListenerAccess) {
                                 StatusPillOk("已开启")
@@ -1390,7 +1365,7 @@ fun SettingsScreen(
                                         modifier = Modifier
                                             .clickable {
                                                 container.floatingOverlayManager.showPreview(8_000L)
-                                                statusMessage = "已显示悬浮助手预览（8 秒后自动隐藏，可拖动或点头像收起）。"
+                                                statusMessage = "已显示悬浮窗预览"
                                             }
                                             .padding(horizontal = 4.dp, vertical = 2.dp)
                                     )
@@ -1412,11 +1387,11 @@ fun SettingsScreen(
 
                     RowDivider()
 
-                    // 离线中文 OCR 与本地索引
+                    // 离线 OCR 索引
                     SettingsRow(
                         icon = AppIcons.Search,
-                        label = "离线中文 OCR 索引",
-                        subtitle = "已缓存 $indexCount 条 · ML Kit 内置 0 Token",
+                        label = "离线 OCR 索引",
+                        subtitle = "已索引 $indexCount 条",
                         onClick = { expandOcrDetails = !expandOcrDetails },
                         trailing = {
                             PocketSwitch(
@@ -1439,15 +1414,11 @@ fun SettingsScreen(
                                 .padding(horizontal = 13.dp, vertical = 10.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            val ocrNote = buildString {
-                                append("每 6 小时增量扫描截图与下载图片。")
-                                if (activeOcrWork?.state == WorkInfo.State.SUCCEEDED) {
-                                    val added = activeOcrWork.outputData.getInt(ScreenshotIndexWorker.KEY_INDEXED_COUNT, 0)
-                                    val skipped = activeOcrWork.outputData.getInt(ScreenshotIndexWorker.KEY_SKIPPED_COUNT, 0)
-                                    append(" 上次新增 $added 张，跳过 $skipped 张。")
-                                }
+                            if (activeOcrWork?.state == WorkInfo.State.SUCCEEDED) {
+                                val added = activeOcrWork.outputData.getInt(ScreenshotIndexWorker.KEY_INDEXED_COUNT, 0)
+                                val skipped = activeOcrWork.outputData.getInt(ScreenshotIndexWorker.KEY_SKIPPED_COUNT, 0)
+                                Text("上次新增 $added 张，跳过 $skipped 张", fontSize = 11.5.sp, color = colors.text3)
                             }
-                            Text(ocrNote, fontSize = 11.5.sp, color = colors.text3)
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Button(
                                     onClick = { ScreenshotIndexWorker.enqueueImmediate(context) },
@@ -1486,8 +1457,8 @@ fun SettingsScreen(
                 SettingsGroup(title = "隐私与安全") {
                     SettingsRow(
                         icon = AppIcons.Shield,
-                        label = "隐私目录禁止上传云端",
-                        subtitle = if (settings.privacyDirectories.isEmpty()) "点击添加保护目录" else "已保护 ${settings.privacyDirectories.size} 个目录",
+                        label = "隐私目录",
+                        subtitle = if (settings.privacyDirectories.isEmpty()) null else "${settings.privacyDirectories.size} 个目录",
                         onClick = { expandPrivacyDirs = !expandPrivacyDirs },
                         trailing = {
                             PocketSwitch(
@@ -1545,9 +1516,8 @@ fun SettingsScreen(
 
                     SettingsRow(
                         icon = AppIcons.Check,
-                        label = "隐私护盾（全档位默认开启）",
-                        subtitle = "屏蔽密码/验证码/账单/.env密钥/证件/隐私目录/定位；仅 4 档提示词点名时按项解锁",
-                        trailing = { StatusPillOk("默认开启") }
+                        label = "隐私护盾",
+                        trailing = { StatusPillOk("已开启") }
                     )
 
                     RowDivider()
@@ -1609,10 +1579,10 @@ fun SettingsScreen(
         AlertDialog(
             onDismissRequest = { showUnrestrictedDialog = false },
             containerColor = colors.surface,
-            title = { Text("切换到「4 档 · 无限制执行」？", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = colors.text) },
+            title = { Text("开启无限制执行？", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = colors.text) },
             text = {
                 Text(
-                    "开启后全机工具与后台自动化将免弹窗直接执行。隐私护盾仍默认屏蔽密码、验证码、金融账单、密钥/.env、身份证、隐私目录与定位；仅当你本轮提示词点名哪方面时才会精准解锁。",
+                    "全机工具将免弹窗执行，隐私项默认屏蔽、按提示词解锁。",
                     fontSize = 13.sp,
                     color = colors.text2
                 )

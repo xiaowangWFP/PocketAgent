@@ -501,7 +501,7 @@ fun ChatScreen(
                 color = if (isListeningVoice) colors.dangerSoft else colors.surface2
             ) {
                 Text(
-                    text = if (isListeningVoice) "正在聆听…说完自动填入（再次点击麦克风停止）" else voiceHint.orEmpty(),
+                    text = if (isListeningVoice) "正在聆听…" else voiceHint.orEmpty(),
                     fontSize = 12.sp,
                     color = if (isListeningVoice) colors.danger else colors.text2,
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
@@ -679,10 +679,10 @@ fun ChatScreen(
         AlertDialog(
             onDismissRequest = { showUnrestrictedConfirmDialog = false },
             containerColor = colors.surface,
-            title = { Text("切换到「4 档 · 无限制执行」？", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = colors.text) },
+            title = { Text("开启无限制执行？", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = colors.text) },
             text = {
                 Text(
-                    "开启后全机工具与后台自动化将免弹窗直接执行。隐私护盾仍默认屏蔽密码、验证码、金融账单、密钥/.env、身份证、隐私目录与定位；仅当你本轮提示词点名哪方面时才会精准解锁。",
+                    "全机工具将免弹窗执行，隐私项默认屏蔽、按提示词解锁。",
                     fontSize = 13.sp,
                     color = colors.text2
                 )

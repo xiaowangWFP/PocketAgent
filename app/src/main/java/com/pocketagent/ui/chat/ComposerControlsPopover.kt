@@ -1129,21 +1129,21 @@ private fun AttachMenuPopoverBody(
 ) {
     val colors = PocketTheme.colors
     val items = listOf(
-        Triple("相册选图", "发送图片给视觉模型", onPickImages),
-        Triple("拍照识图", "调用系统相机拍摄", onTakePhoto),
-        Triple("选择文件", "PDF / Word / TXT 等", onPickFile)
+        "相册选图" to onPickImages,
+        "拍照识图" to onTakePhoto,
+        "选择文件" to onPickFile
     )
     Column(
         modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
-        items.forEachIndexed { idx, (label, desc, action) ->
+        items.forEachIndexed { idx, (label, action) ->
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(12.dp))
                     .clickable(onClick = action)
-                    .padding(horizontal = 10.dp, vertical = 9.dp),
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
@@ -1157,19 +1157,12 @@ private fun AttachMenuPopoverBody(
                     tint = colors.accentStrong,
                     modifier = Modifier.size(16.dp)
                 )
-                Column {
-                    Text(
-                        text = label,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = colors.text
-                    )
-                    Text(
-                        text = desc,
-                        fontSize = 10.5.sp,
-                        color = colors.text3
-                    )
-                }
+                Text(
+                    text = label,
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = colors.text
+                )
             }
         }
     }
@@ -1281,11 +1274,6 @@ private fun ContextWindowPopoverBody(
                         )
                     }
                 }
-                Text(
-                    text = "达到 75% 预算时自动保留前缀并裁剪旧消息",
-                    fontSize = 11.sp,
-                    color = colors.text3
-                )
             }
         }
 
@@ -1465,7 +1453,7 @@ private fun ExecutionModePopoverBody(
                 modifier = Modifier.size(16.dp)
             )
             Text(
-                text = "执行权限档位",
+                text = "执行权限",
                 fontSize = 14.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = colors.text,
@@ -1527,21 +1515,6 @@ private fun ExecutionModePopoverBody(
                     )
                 }
             }
-        }
-
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(10.dp),
-            color = if (colors.isDark) Color(0xFF1A1A1F) else colors.surface2,
-            border = BorderStroke(1.dp, colors.borderSoft)
-        ) {
-            Text(
-                text = "隐私护盾默认全档位生效（密码/验证码/金融账单/密钥/.env/身份证/隐私目录/定位均屏蔽）；在 4 档中，你的提示词明确点名哪方面即本轮精准解锁哪方面，结束自动重新上锁。\n沙箱目录：$sandboxPath",
-                fontSize = 10.5.sp,
-                lineHeight = 15.sp,
-                color = colors.text3,
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
-            )
         }
     }
 }

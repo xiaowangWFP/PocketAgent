@@ -115,7 +115,7 @@ class FloatingOverlayManager(
         mainHandler.post {
             if (!canDrawOverlays() || windowManager == null) return@post
             cancelPreviewTimer()
-            val previewMsg = "正在帮你在后台查资料，拖动可移动，点我头像可收起对话框～"
+            val previewMsg = "正在后台处理任务…"
             if (rootView == null) {
                 createAndAttach(previewMsg, headerLabel = "PocketAgent")
             } else {

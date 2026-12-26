@@ -162,6 +162,7 @@ class MainActivity : ComponentActivity() {
                         AppRoute.CHAT -> {
                             ModalNavigationDrawer(
                                 drawerState = drawerState,
+                                gesturesEnabled = drawerState.isOpen,
                                 scrimColor = colors.scrim,
                                 drawerContent = {
                                     PocketNavigationDrawerContent(

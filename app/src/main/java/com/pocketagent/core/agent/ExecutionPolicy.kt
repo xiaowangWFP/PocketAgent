@@ -18,26 +18,26 @@ enum class ExecutionMode(
     CHAT_READ_ONLY(
         key = "chat_read_only",
         shortLabel = "只读",
-        fullLabel = "1 档 · 仅聊天（只读）",
-        description = "可读取文件与查资料，严禁一切写入、修改、系统控制、终端与跨 App 执行"
+        fullLabel = "仅聊天（只读）",
+        description = "可读文件，不执行操作"
     ),
     SANDBOX_ASK_OUTSIDE(
         key = "sandbox_ask",
         shortLabel = "沙箱",
-        fullLabel = "2 档 · 沙箱执行（越界询问）",
-        description = "沙箱目录内自由读写与跑终端；触碰沙箱外手机文件、系统设置或跨 App 均弹窗由你决定"
+        fullLabel = "沙箱执行",
+        description = "沙箱内直行，外部需确认"
     ),
     AUTO_DECIDE(
         key = "auto_decide",
         shortLabel = "自动",
-        fullLabel = "3 档 · 自动决定",
-        description = "只读与可逆安全操作自动放行；高危覆盖删除、外部数据污染后的敏感外发与金钱页弹窗确认"
+        fullLabel = "自动决定",
+        description = "安全自动，高危确认"
     ),
     UNRESTRICTED(
         key = "unrestricted",
         shortLabel = "无限制",
-        fullLabel = "4 档 · 无限制执行",
-        description = "全机接口与后台自动化零弹窗直通；隐私项默认软件屏蔽，提示词点名哪方面即本轮解锁哪方面"
+        fullLabel = "无限制执行",
+        description = "免确认，隐私按词解锁"
     );
 
     companion object {

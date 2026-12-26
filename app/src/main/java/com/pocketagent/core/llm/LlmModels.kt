@@ -15,6 +15,29 @@ data class ModelCapabilities(
     val maxContextTokens: Int = 32_000
 )
 
+@Serializable
+data class RemoteModelMetadata(
+    val id: String,
+    val contextLength: Int? = null,
+    val supportsReasoning: Boolean? = null,
+    val supportedReasoningEfforts: List<String>? = null,
+    val supportsVision: Boolean? = null,
+    val supportsToolCalling: Boolean? = null,
+    val fetchedAt: Long = 0L
+)
+
+data class ResolvedModelCapabilities(
+    val maxContextTokens: Int,
+    val supportedReasoningEfforts: List<String>,
+    val supportsVision: Boolean,
+    val supportsToolCalling: Boolean,
+    val isKnownModel: Boolean,
+    val fromRemoteMetadata: Boolean
+) {
+    val supportsReasoning: Boolean
+        get() = supportedReasoningEfforts.isNotEmpty()
+}
+
 data class ModelProfile(
     val id: String,
     val name: String,
@@ -79,5 +102,6 @@ data class ToolStepRecord(
     val summary: String,
     val outputPreview: String,
     val success: Boolean,
-    val durationMs: Long
+    val durationMs: Long,
+    val narration: String = ""
 )

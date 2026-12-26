@@ -465,7 +465,7 @@ class MiniBrowserEngine(
             ToolResult(
                 success = true,
                 content = "已在应用内展开微型浏览器窗口。当前 URL：${s.url.ifBlank { "(空白)" }}",
-                uiMetadata = if (s.url.isNotBlank()) buildBrowserMeta(s.url, s.title) else emptyMap()
+                uiMetadata = emptyMap()
             )
         }
     }
@@ -490,7 +490,7 @@ class MiniBrowserEngine(
         return ToolResult(
             success = true,
             content = obj.toString(),
-            uiMetadata = if (s.url.isNotBlank()) buildBrowserMeta(s.url, s.title) else emptyMap()
+            uiMetadata = emptyMap()
         )
     }
 
@@ -510,8 +510,6 @@ class MiniBrowserEngine(
 
     override suspend fun screenshotVision(prompt: String?): ToolResult = opMutex.withLock {
         val wv = webView ?: return@withLock ToolResult(false, "内置浏览器尚未打开页面，请先调用 search 或 open。")
-        val curUrl = _state.value.url
-        val curTitle = _state.value.title
         val savedFile = withContext(Dispatchers.Main) {
             runCatching {
                 val w = wv.width.takeIf { it > 100 } ?: 1080
@@ -549,7 +547,7 @@ class MiniBrowserEngine(
                     return@withLock ToolResult(
                         success = true,
                         content = "网页截屏视觉识别（${savedFile.name}）：\n\n${descRes.getOrNull().orEmpty()}",
-                        uiMetadata = buildBrowserMeta(curUrl, curTitle)
+                        uiMetadata = emptyMap()
                     )
                 }
             }
@@ -563,7 +561,7 @@ class MiniBrowserEngine(
         } else {
             "已截取网页画面并保存至 ${savedFile.absolutePath}（当前模型未开启视觉，未能直接看图解析）。"
         }
-        ToolResult(true, body, buildBrowserMeta(curUrl, curTitle))
+        ToolResult(true, body, emptyMap())
     }
 
     private fun enqueueSystemDownload(url: String, fileName: String): Result<Long> = runCatching {

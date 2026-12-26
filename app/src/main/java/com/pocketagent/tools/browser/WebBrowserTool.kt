@@ -47,7 +47,7 @@ class WebBrowserTool(
             "open（打开 http/https 网址）、read_page（分页续读当前页）、click（按 elementId 点击）、" +
             "type（按 elementId 输入，严禁密码框，可选 submit=true）、scroll（down/up/top/bottom）、" +
             "back/forward/reload、download（接系统 DownloadManager 下载 http/https 文件）、" +
-            "screenshot_vision（截取当前网页画面交由视觉模型分析图表/排版，或离线 OCR 兜底）、" +
+            "screenshot_vision（仅截取内置浏览器当前已打开网页画面交由视觉模型分析，非手机其他 App 屏幕）、" +
             "show/hide（向用户展示或隐藏内置浏览器窗口）、status。"
 
     override val riskLevel: RiskLevel = RiskLevel.READ_ONLY

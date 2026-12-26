@@ -128,6 +128,8 @@ class MainActivity : ComponentActivity() {
                 val sessions by chatViewModel.sessions.collectAsStateWithLifecycle()
                 val chatState by chatViewModel.uiState.collectAsStateWithLifecycle()
                 val activeProfile by chatViewModel.activeProfile.collectAsStateWithLifecycle()
+                val scheduledTasks by container.scheduledTaskManager.tasks.collectAsStateWithLifecycle()
+                val enabledTaskCount = remember(scheduledTasks) { scheduledTasks.count { it.enabled } }
 
                 val sharedRouteTrigger by pendingRouteToChat
                 androidx.compose.runtime.LaunchedEffect(sharedRouteTrigger) {
@@ -145,7 +147,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                if (currentRoute == AppRoute.PLUGINS || currentRoute == AppRoute.AUTOMATIONS) {
+                if (currentRoute == AppRoute.PLUGINS) {
                     BackHandler { currentRoute = AppRoute.SETTINGS }
                 } else if (currentRoute != AppRoute.CHAT) {
                     BackHandler { currentRoute = AppRoute.CHAT }
@@ -184,6 +186,11 @@ class MainActivity : ComponentActivity() {
                                             scope.launch { drawerState.close() }
                                             currentRoute = AppRoute.HISTORY
                                         },
+                                        enabledTaskCount = enabledTaskCount,
+                                        onOpenAutomations = {
+                                            scope.launch { drawerState.close() }
+                                            currentRoute = AppRoute.AUTOMATIONS
+                                        },
                                         onOpenSettings = {
                                             scope.launch { drawerState.close() }
                                             currentRoute = AppRoute.SETTINGS
@@ -210,8 +217,7 @@ class MainActivity : ComponentActivity() {
                             SettingsScreen(
                                 container = container,
                                 onBack = { currentRoute = AppRoute.CHAT },
-                                onOpenPlugins = { currentRoute = AppRoute.PLUGINS },
-                                onOpenAutomations = { currentRoute = AppRoute.AUTOMATIONS }
+                                onOpenPlugins = { currentRoute = AppRoute.PLUGINS }
                             )
                         }
 
@@ -225,7 +231,7 @@ class MainActivity : ComponentActivity() {
                         AppRoute.AUTOMATIONS -> {
                             AutomationsScreen(
                                 container = container,
-                                onBack = { currentRoute = AppRoute.SETTINGS },
+                                onBack = { currentRoute = AppRoute.CHAT },
                                 onOpenSession = { sessionId ->
                                     currentRoute = AppRoute.CHAT
                                     chatViewModel.selectSession(sessionId)
@@ -238,11 +244,21 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        (application as PocketAgentApp).container.floatingOverlayManager.setAppInForeground(true)
+    }
+
     override fun onResume() {
         super.onResume()
         if (::chatViewModel.isInitialized) {
             chatViewModel.refreshStoragePermission()
         }
+    }
+
+    override fun onStop() {
+        (application as PocketAgentApp).container.floatingOverlayManager.setAppInForeground(false)
+        super.onStop()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -287,10 +303,12 @@ private fun PocketNavigationDrawerContent(
     sessions: List<ChatSessionEntity>,
     currentSessionId: String?,
     activeProfile: ModelProfile?,
+    enabledTaskCount: Int,
     onNewChat: () -> Unit,
     onSelectSession: (String) -> Unit,
     onDeleteSession: (String) -> Unit,
     onOpenMemory: () -> Unit,
+    onOpenAutomations: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
     val colors = PocketTheme.colors
@@ -435,6 +453,13 @@ private fun PocketNavigationDrawerContent(
                 isPrimary = false,
                 onClick = onOpenMemory
             )
+            DrawerNavItem(
+                icon = AppIcons.AlarmClock,
+                label = "定时任务",
+                badgeText = if (enabledTaskCount > 0) "$enabledTaskCount" else null,
+                isPrimary = false,
+                onClick = onOpenAutomations
+            )
 
             HorizontalDivider(
                 thickness = 1.dp,
@@ -570,6 +595,7 @@ private fun DrawerNavItem(
     icon: ImageVector,
     label: String,
     isPrimary: Boolean,
+    badgeText: String? = null,
     onClick: () -> Unit
 ) {
     val colors = PocketTheme.colors
@@ -592,7 +618,23 @@ private fun DrawerNavItem(
             text = label,
             fontSize = 14.5.sp,
             fontWeight = if (isPrimary) FontWeight.SemiBold else FontWeight.Medium,
-            color = if (isPrimary) colors.accentStrong else colors.text
+            color = if (isPrimary) colors.accentStrong else colors.text,
+            modifier = Modifier.weight(1f)
         )
+        if (!badgeText.isNullOrBlank()) {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(colors.accentSoft)
+                    .padding(horizontal = 7.dp, vertical = 2.dp)
+            ) {
+                Text(
+                    text = badgeText,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.accentStrong
+                )
+            }
+        }
     }
 }

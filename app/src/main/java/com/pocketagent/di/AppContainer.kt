@@ -13,6 +13,8 @@ import com.pocketagent.core.automation.ScheduledTaskManager
 import com.pocketagent.core.llm.LocalModelCatalog
 import com.pocketagent.core.llm.LocalModelManager
 import com.pocketagent.core.llm.LocalModelRuntimeManager
+import com.pocketagent.core.llm.ModelCapabilityCatalog
+import com.pocketagent.core.llm.ModelMetadataCache
 import com.pocketagent.core.llm.ModelRouter
 import com.pocketagent.core.plugin.McpHttpClient
 import com.pocketagent.core.plugin.PluginManager
@@ -91,12 +93,17 @@ class AppContainer(context: Context) {
         mcpClient = mcpHttpClient
     )
 
+    val modelMetadataCache: ModelMetadataCache = ModelMetadataCache(
+        cacheFile = File(appContext.filesDir, "model_cache/model_metadata_cache.json")
+    )
+
     val modelRouter: ModelRouter = ModelRouter(
         dao = database.modelProfileDao(),
         securePrefs = securePrefs,
         settingsPrefs = settingsPrefs,
         httpClient = httpClient,
-        localBackend = localModelRuntimeManager
+        localBackend = localModelRuntimeManager,
+        metadataCache = modelMetadataCache
     )
 
     val safetyGuard: SafetyGuard = SafetyGuard()
@@ -104,6 +111,9 @@ class AppContainer(context: Context) {
 
     @Volatile
     var activeRunCanceller: (() -> Unit)? = null
+
+    @Volatile
+    var onOverlayPromptSubmit: ((String) -> Unit)? = null
 
     @Volatile
     private var cachedPhoneUseBlockedPackages: Set<String> = emptySet()
@@ -123,6 +133,9 @@ class AppContainer(context: Context) {
         onEmergencyStop = { activeRunCanceller?.invoke() },
         onApprovalDecision = { approvalId, decision ->
             safetyGuard.submitDecision(approvalId, decision)
+        },
+        onSubmitPrompt = { prompt ->
+            onOverlayPromptSubmit?.invoke(prompt)
         }
     )
 
@@ -239,10 +252,31 @@ class AppContainer(context: Context) {
             settingsPrefs.snapshot().maxAgentSteps
         },
         reasoningEffortProvider = {
-            settingsPrefs.snapshot().reasoningEffort
+            val active = modelRouter.getActiveProfile()
+            val requested = settingsPrefs.snapshot().reasoningEffort
+            if (active != null) {
+                val resolved = modelRouter.resolveCapabilities(active)
+                ModelCapabilityCatalog.resolveEffectiveReasoningEffort(
+                    requested = requested,
+                    supportedEfforts = resolved.supportedReasoningEfforts
+                )
+            } else {
+                requested
+            }
         },
         contextLimitProvider = {
-            settingsPrefs.snapshot().contextLimitTokens
+            val active = modelRouter.getActiveProfile()
+            val configured = settingsPrefs.snapshot().contextLimitTokens
+            if (active != null) {
+                val modelMax = modelRouter.resolveCapabilities(active).maxContextTokens
+                if (configured > 0) {
+                    configured.coerceIn(com.pocketagent.data.prefs.AppSettingsPrefs.MIN_CONTEXT_LIMIT_TOKENS, modelMax)
+                } else {
+                    modelMax
+                }
+            } else {
+                configured
+            }
         },
         dynamicToolsProvider = {
             pluginManager.buildDynamicTools()
@@ -274,6 +308,7 @@ class AppContainer(context: Context) {
                 cachedPhoneUseBlockedPackages = snap.phoneUseBlockedPackages
                 cachedExecutionMode = ExecutionMode.fromKey(snap.executionMode)
                 cachedPrivacyDirectories = snap.privacyDirectories
+                floatingOverlayManager.setPersistentMode(snap.persistentFloatingIcon)
             }
         }
     }

@@ -1,0 +1,236 @@
+package com.pocketagent.service
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class OverlayPositionCalculatorTest {
+
+    private val screenW = 1080
+    private val screenH = 2400
+    private val mascotSize = 168
+    private val bubbleW = 768
+    private val gapW = 12
+    private val safeLeft = 24
+    private val safeTop = 96
+    private val safeRight = 24
+    private val safeBottom = 144
+
+    @Test
+    fun mascotOnRight_opensBubbleToTheLeftWithoutMovingMascot() {
+        val mascotX = screenW - safeRight - mascotSize
+        val mascotY = 800
+        val placement = OverlayPositionCalculator.computeBubblePlacement(
+            mascotX = mascotX,
+            mascotY = mascotY,
+            mascotSize = mascotSize,
+            bubbleW = bubbleW,
+            bubbleH = 420,
+            gapW = gapW,
+            screenW = screenW,
+            screenH = screenH,
+            safeLeft = safeLeft,
+            safeTop = safeTop,
+            safeRight = safeRight,
+            safeBottom = safeBottom
+        )
+        assertTrue(placement.tailOnRight)
+        assertEquals(mascotX - gapW - bubbleW, placement.windowX)
+        assertEquals(mascotY + mascotSize / 2 - 210, placement.windowY)
+        assertEquals(210f, placement.tailCenterYInBubble, 0.01f)
+    }
+
+    @Test
+    fun mascotOnLeft_opensBubbleToTheRightWithoutMovingMascot() {
+        val mascotX = safeLeft
+        val mascotY = 900
+        val placement = OverlayPositionCalculator.computeBubblePlacement(
+            mascotX = mascotX,
+            mascotY = mascotY,
+            mascotSize = mascotSize,
+            bubbleW = bubbleW,
+            bubbleH = 400,
+            gapW = gapW,
+            screenW = screenW,
+            screenH = screenH,
+            safeLeft = safeLeft,
+            safeTop = safeTop,
+            safeRight = safeRight,
+            safeBottom = safeBottom
+        )
+        assertFalse(placement.tailOnRight)
+        assertEquals(mascotX + mascotSize + gapW, placement.windowX)
+        assertEquals(mascotY + mascotSize / 2 - 200, placement.windowY)
+        assertEquals(200f, placement.tailCenterYInBubble, 0.01f)
+    }
+
+    @Test
+    fun mascotNearTopAndBottom_clampsBubbleInsideSafeBoundsAndTracksTail() {
+        val topPlacement = OverlayPositionCalculator.computeBubblePlacement(
+            mascotX = screenW - safeRight - mascotSize,
+            mascotY = safeTop,
+            mascotSize = mascotSize,
+            bubbleW = bubbleW,
+            bubbleH = 520,
+            gapW = gapW,
+            screenW = screenW,
+            screenH = screenH,
+            safeLeft = safeLeft,
+            safeTop = safeTop,
+            safeRight = safeRight,
+            safeBottom = safeBottom
+        )
+        assertEquals(safeTop, topPlacement.windowY)
+        assertEquals(mascotSize / 2f, topPlacement.tailCenterYInBubble, 0.01f)
+
+        val bottomMascotY = screenH - safeBottom - mascotSize
+        val bottomPlacement = OverlayPositionCalculator.computeBubblePlacement(
+            mascotX = screenW - safeRight - mascotSize,
+            mascotY = bottomMascotY,
+            mascotSize = mascotSize,
+            bubbleW = bubbleW,
+            bubbleH = 600,
+            gapW = gapW,
+            screenW = screenW,
+            screenH = screenH,
+            safeLeft = safeLeft,
+            safeTop = safeTop,
+            safeRight = safeRight,
+            safeBottom = safeBottom
+        )
+        assertEquals(screenH - safeBottom - 600, bottomPlacement.windowY)
+        assertEquals((bottomMascotY + mascotSize / 2) - bottomPlacement.windowY.toFloat(), bottomPlacement.tailCenterYInBubble, 0.01f)
+    }
+
+    @Test
+    fun streamingBubbleGrowth_keepsPreferredTopUntilHittingBottomBound() {
+        val mascotX = screenW - safeRight - mascotSize
+        val mascotY = 1800
+        val initialTop = 1600
+        val roomAvailable = OverlayPositionCalculator.computeBubblePlacement(
+            mascotX = mascotX,
+            mascotY = mascotY,
+            mascotSize = mascotSize,
+            bubbleW = bubbleW,
+            bubbleH = 500,
+            gapW = gapW,
+            screenW = screenW,
+            screenH = screenH,
+            safeLeft = safeLeft,
+            safeTop = safeTop,
+            safeRight = safeRight,
+            safeBottom = safeBottom,
+            preferredBubbleY = initialTop
+        )
+        assertEquals(initialTop, roomAvailable.windowY)
+
+        val hitsBottom = OverlayPositionCalculator.computeBubblePlacement(
+            mascotX = mascotX,
+            mascotY = mascotY,
+            mascotSize = mascotSize,
+            bubbleW = bubbleW,
+            bubbleH = 900,
+            gapW = gapW,
+            screenW = screenW,
+            screenH = screenH,
+            safeLeft = safeLeft,
+            safeTop = safeTop,
+            safeRight = safeRight,
+            safeBottom = safeBottom,
+            preferredBubbleY = initialTop
+        )
+        assertEquals(screenH - safeBottom - 900, hitsBottom.windowY)
+        assertEquals((mascotY + mascotSize / 2) - hitsBottom.windowY.toFloat(), hitsBottom.tailCenterYInBubble, 0.01f)
+    }
+
+    @Test
+    fun resizeFromBottomLeft_expandsLeftAndDownKeepingRightAndTopAnchored() {
+        val startX = 200
+        val startY = 600
+        val startW = 600
+        val startH = 400
+        val resized = OverlayPositionCalculator.computeResizedBubbleFromBottomLeft(
+            startX = startX,
+            startY = startY,
+            startW = startW,
+            startH = startH,
+            dx = -100,
+            dy = 150,
+            minW = 450,
+            maxW = 900,
+            minH = 300,
+            maxH = 1200,
+            screenW = screenW,
+            screenH = screenH,
+            safeLeft = safeLeft,
+            safeTop = safeTop,
+            safeRight = safeRight,
+            safeBottom = safeBottom
+        )
+        assertEquals(700, resized.width)
+        assertEquals(550, resized.height)
+        assertEquals(startX + startW, resized.windowX + resized.width)
+        assertEquals(startY, resized.windowY)
+    }
+
+    @Test
+    fun resizeFromBottomLeft_shrinksAndClampsAtMinBounds() {
+        val startX = 200
+        val startY = 600
+        val startW = 600
+        val startH = 400
+        val resized = OverlayPositionCalculator.computeResizedBubbleFromBottomLeft(
+            startX = startX,
+            startY = startY,
+            startW = startW,
+            startH = startH,
+            dx = 500,
+            dy = -500,
+            minW = 450,
+            maxW = 900,
+            minH = 300,
+            maxH = 1200,
+            screenW = screenW,
+            screenH = screenH,
+            safeLeft = safeLeft,
+            safeTop = safeTop,
+            safeRight = safeRight,
+            safeBottom = safeBottom
+        )
+        assertEquals(450, resized.width)
+        assertEquals(300, resized.height)
+        assertEquals(startX + startW, resized.windowX + resized.width)
+        assertEquals(startY, resized.windowY)
+    }
+
+    @Test
+    fun resizeFromBottomLeft_clampsInsideSafeScreenBounds() {
+        val startX = 200
+        val startY = 1800
+        val startW = 600
+        val startH = 300
+        val resized = OverlayPositionCalculator.computeResizedBubbleFromBottomLeft(
+            startX = startX,
+            startY = startY,
+            startW = startW,
+            startH = startH,
+            dx = -500,
+            dy = 900,
+            minW = 450,
+            maxW = 1000,
+            minH = 300,
+            maxH = 1200,
+            screenW = screenW,
+            screenH = screenH,
+            safeLeft = safeLeft,
+            safeTop = safeTop,
+            safeRight = safeRight,
+            safeBottom = safeBottom
+        )
+        assertEquals(safeLeft, resized.windowX)
+        assertEquals(startX + startW - safeLeft, resized.width)
+        assertEquals(screenH - safeBottom - startY, resized.height)
+        assertEquals(startY, resized.windowY)
+    }
+}

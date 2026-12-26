@@ -105,7 +105,6 @@ import com.pocketagent.data.worker.ScreenshotIndexWorker
 import com.pocketagent.di.AppContainer
 import com.pocketagent.service.NotificationInboxStore
 import com.pocketagent.tools.phoneuse.AgentAccessibilityService
-import com.pocketagent.ui.common.DeviceAuthHelper
 import com.pocketagent.ui.common.ModelPickerDialog
 import com.pocketagent.ui.common.PocketSegmentedControl
 import com.pocketagent.ui.common.PocketSwitch
@@ -122,7 +121,6 @@ fun SettingsScreen(
     container: AppContainer,
     onBack: () -> Unit = {},
     onOpenPlugins: () -> Unit = {},
-    onOpenAutomations: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -160,7 +158,7 @@ fun SettingsScreen(
     var expandOcrDetails by remember { mutableStateOf(false) }
     var expandPrivacyDirs by remember { mutableStateOf(false) }
     var expandExecutionMode by remember { mutableStateOf(false) }
-    var showUnrestrictedDialog by remember { mutableStateOf(false) }
+    var expandSystemPermissions by remember { mutableStateOf(false) }
 
     val a11yConnected by AgentAccessibilityService.serviceState.collectAsStateWithLifecycle()
     var canDrawOverlays by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
@@ -171,7 +169,6 @@ fun SettingsScreen(
     val memories by container.database.userMemoryDao().observeAll()
         .collectAsStateWithLifecycle(initialValue = emptyList())
     val pluginState by container.pluginManager.state.collectAsStateWithLifecycle()
-    val scheduledTasks by container.scheduledTaskManager.tasks.collectAsStateWithLifecycle()
 
     var customPromptDraft by remember(settings.customSystemPrompt) { mutableStateOf(settings.customSystemPrompt) }
     var showPromptPreview by remember { mutableStateOf(false) }
@@ -225,7 +222,7 @@ fun SettingsScreen(
         val ok = result[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
             result[Manifest.permission.ACCESS_COARSE_LOCATION] == true
         hasLocationAccess = ok
-        statusMessage = if (ok) "已授予定位权限（仍受隐私护盾默认屏蔽，4 档提示词提及定位时解锁）。" else "未授予定位权限。"
+        statusMessage = if (ok) "已授予定位权限。" else "未授予定位权限。"
     }
 
     val hasCallPhonePermFn: () -> Boolean = {
@@ -958,8 +955,21 @@ fun SettingsScreen(
                 val enabledSkillCount = pluginState.skills.count { it.enabled }
                 val enabledMcpToolsCount = pluginState.mcpServers.filter { it.enabled }.sumOf { it.cachedTools.size }
                 val enabledHttpCount = pluginState.httpServices.count { it.enabled }
-                val enabledTaskCount = scheduledTasks.count { it.enabled }
                 val currentMode = ExecutionMode.fromKey(settings.executionMode)
+                val grantedPermissionsCount = listOf(
+                    hasAllFilesAccess,
+                    a11yConnected,
+                    canDrawOverlays,
+                    hasCalendarAccess,
+                    hasContactsAccess,
+                    canWriteSettings,
+                    hasDndAccess,
+                    ignoringBattery,
+                    hasLocationAccess,
+                    hasCallPhoneAccess,
+                    hasNotifListenerAccess
+                ).count { it }
+                val totalPermissionsCount = 11
                 SettingsGroup(title = "权限与工具") {
                     // 执行权限
                     SettingsRow(
@@ -1005,21 +1015,8 @@ fun SettingsScreen(
                                             RoundedCornerShape(10.dp)
                                         )
                                         .clickable {
-                                            if (mode == ExecutionMode.UNRESTRICTED && currentMode != ExecutionMode.UNRESTRICTED) {
-                                                DeviceAuthHelper.authenticateForUnrestricted(context) { result ->
-                                                    when (result) {
-                                                        DeviceAuthHelper.AuthResult.Verified -> {
-                                                            scope.launch { container.settingsPrefs.setExecutionMode(ExecutionMode.UNRESTRICTED) }
-                                                            statusMessage = "已解锁「4 档 · 无限制执行」（隐私护盾仍默认开启）。"
-                                                        }
-                                                        DeviceAuthHelper.AuthResult.FallbackDialogRequired -> showUnrestrictedDialog = true
-                                                        else -> Unit
-                                                    }
-                                                }
-                                            } else {
-                                                scope.launch { container.settingsPrefs.setExecutionMode(mode) }
-                                                statusMessage = "已切换为「${mode.fullLabel}」。"
-                                            }
+                                            scope.launch { container.settingsPrefs.setExecutionMode(mode) }
+                                            statusMessage = "已切换为「${mode.fullLabel}」。"
                                         }
                                         .padding(horizontal = 10.dp, vertical = 8.dp),
                                     verticalAlignment = Alignment.CenterVertically
@@ -1043,6 +1040,278 @@ fun SettingsScreen(
 
                     RowDivider()
 
+                    // 系统权限（整合全部 11 项系统授权入口）
+                    SettingsRow(
+                        icon = AppIcons.Lock,
+                        label = "系统权限",
+                        subtitle = "已开启 $grantedPermissionsCount / $totalPermissionsCount",
+                        accentIcon = grantedPermissionsCount < totalPermissionsCount,
+                        onClick = { expandSystemPermissions = !expandSystemPermissions },
+                        trailing = { ChevronTrailing(expanded = expandSystemPermissions) }
+                    )
+                    AnimatedVisibility(visible = expandSystemPermissions) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(colors.bg.copy(alpha = 0.55f))
+                        ) {
+                            // 所有文件访问
+                            SettingsRow(
+                                icon = AppIcons.Folder,
+                                label = "所有文件访问",
+                                trailing = {
+                                    if (hasAllFilesAccess) {
+                                        StatusPillOk("已开启")
+                                    } else {
+                                        SmallAccentButton("去授权") {
+                                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                                val intent = Intent(
+                                                    Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                                    Uri.parse("package:${context.packageName}")
+                                                )
+                                                runCatching { context.startActivity(intent) }.onFailure {
+                                                    context.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            )
+
+                            RowDivider()
+
+                            // 无障碍服务
+                            SettingsRow(
+                                icon = AppIcons.Phone,
+                                label = "无障碍服务",
+                                trailing = {
+                                    if (a11yConnected) {
+                                        StatusPillOk("已开启")
+                                    } else {
+                                        SmallAccentButton("去开启") {
+                                            runCatching { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                                        }
+                                    }
+                                }
+                            )
+
+                            RowDivider()
+
+                            // 悬浮窗
+                            SettingsRow(
+                                icon = AppIcons.Overlay,
+                                label = "悬浮窗",
+                                trailing = {
+                                    if (canDrawOverlays) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Text(
+                                                text = "预览",
+                                                fontSize = 12.sp,
+                                                color = colors.accentStrong,
+                                                modifier = Modifier
+                                                    .clickable {
+                                                        container.floatingOverlayManager.showPreview(8_000L)
+                                                        statusMessage = "已显示悬浮窗预览"
+                                                    }
+                                                    .padding(horizontal = 4.dp, vertical = 2.dp)
+                                            )
+                                            StatusPillOk("已开启")
+                                        }
+                                    } else {
+                                        SmallAccentButton("去授权") {
+                                            val intent = Intent(
+                                                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                                Uri.parse("package:${context.packageName}")
+                                            )
+                                            runCatching { context.startActivity(intent) }.onFailure {
+                                                context.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION))
+                                            }
+                                        }
+                                    }
+                                }
+                            )
+
+                            RowDivider()
+
+                            // 日历与闹钟
+                            SettingsRow(
+                                icon = AppIcons.Calendar,
+                                label = "日历与闹钟",
+                                trailing = {
+                                    if (hasCalendarAccess) {
+                                        StatusPillOk("已开启")
+                                    } else {
+                                        SmallAccentButton("去授权") {
+                                            calendarPermLauncher.launch(
+                                                arrayOf(
+                                                    Manifest.permission.READ_CALENDAR,
+                                                    Manifest.permission.WRITE_CALENDAR
+                                                )
+                                            )
+                                        }
+                                    }
+                                }
+                            )
+
+                            RowDivider()
+
+                            // 通讯录
+                            SettingsRow(
+                                icon = AppIcons.Phone,
+                                label = "通讯录",
+                                trailing = {
+                                    if (hasContactsAccess) {
+                                        StatusPillOk("已开启")
+                                    } else {
+                                        SmallAccentButton(if (hasReadContactsOnly) "补写权限" else "去授权") {
+                                            contactsPermLauncher.launch(
+                                                arrayOf(
+                                                    Manifest.permission.READ_CONTACTS,
+                                                    Manifest.permission.WRITE_CONTACTS
+                                                )
+                                            )
+                                        }
+                                    }
+                                }
+                            )
+
+                            RowDivider()
+
+                            // 修改系统设置
+                            SettingsRow(
+                                icon = AppIcons.Sliders,
+                                label = "修改系统设置",
+                                trailing = {
+                                    if (canWriteSettings) {
+                                        StatusPillOk("已开启")
+                                    } else {
+                                        SmallAccentButton("去授权") {
+                                            runCatching {
+                                                context.startActivity(
+                                                    Intent(
+                                                        Settings.ACTION_MANAGE_WRITE_SETTINGS,
+                                                        Uri.parse("package:${context.packageName}")
+                                                    )
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            )
+
+                            RowDivider()
+
+                            // 勿扰模式
+                            SettingsRow(
+                                icon = AppIcons.Volume,
+                                label = "勿扰模式",
+                                trailing = {
+                                    if (hasDndAccess) {
+                                        StatusPillOk("已开启")
+                                    } else {
+                                        SmallAccentButton("去开启") {
+                                            runCatching {
+                                                context.startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
+                                            }
+                                        }
+                                    }
+                                }
+                            )
+
+                            RowDivider()
+
+                            // 后台保活
+                            SettingsRow(
+                                icon = AppIcons.AlarmClock,
+                                label = "后台保活",
+                                trailing = {
+                                    if (ignoringBattery) {
+                                        StatusPillOk("已开启")
+                                    } else {
+                                        SmallAccentButton("去开启") {
+                                            runCatching {
+                                                @Suppress("BatteryLife")
+                                                context.startActivity(
+                                                    Intent(
+                                                        Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                                        Uri.parse("package:${context.packageName}")
+                                                    )
+                                                )
+                                            }.onFailure {
+                                                runCatching {
+                                                    context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            )
+
+                            RowDivider()
+
+                            // 位置信息
+                            SettingsRow(
+                                icon = AppIcons.Globe,
+                                label = "位置信息",
+                                trailing = {
+                                    if (hasLocationAccess) {
+                                        StatusPillOk("已开启")
+                                    } else {
+                                        SmallAccentButton("去授权") {
+                                            locationPermLauncher.launch(
+                                                arrayOf(
+                                                    Manifest.permission.ACCESS_FINE_LOCATION,
+                                                    Manifest.permission.ACCESS_COARSE_LOCATION
+                                                )
+                                            )
+                                        }
+                                    }
+                                }
+                            )
+
+                            RowDivider()
+
+                            // 直接拨号
+                            SettingsRow(
+                                icon = AppIcons.Phone,
+                                label = "直接拨号",
+                                trailing = {
+                                    if (hasCallPhoneAccess) {
+                                        StatusPillOk("已开启")
+                                    } else {
+                                        SmallAccentButton("去授权") {
+                                            callPhonePermLauncher.launch(Manifest.permission.CALL_PHONE)
+                                        }
+                                    }
+                                }
+                            )
+
+                            RowDivider()
+
+                            // 通知读取
+                            SettingsRow(
+                                icon = AppIcons.Info,
+                                label = "通知读取",
+                                trailing = {
+                                    if (hasNotifListenerAccess) {
+                                        StatusPillOk("已开启")
+                                    } else {
+                                        SmallAccentButton("去开启") {
+                                            runCatching {
+                                                context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                                            }
+                                        }
+                                    }
+                                }
+                            )
+                        }
+                    }
+
+                    RowDivider()
+
                     // 外接插件
                     SettingsRow(
                         icon = AppIcons.Wrench,
@@ -1053,43 +1322,6 @@ fun SettingsScreen(
                         accentIcon = true,
                         onClick = onOpenPlugins,
                         trailing = { ChevronTrailing(expanded = false) }
-                    )
-
-                    RowDivider()
-
-                    // 定时任务
-                    SettingsRow(
-                        icon = AppIcons.AlarmClock,
-                        label = "定时任务",
-                        subtitle = if (scheduledTasks.isEmpty()) null else "已启用 $enabledTaskCount / ${scheduledTasks.size}",
-                        accentIcon = true,
-                        onClick = onOpenAutomations,
-                        trailing = { ChevronTrailing(expanded = false) }
-                    )
-
-                    RowDivider()
-
-                    // 所有文件访问
-                    SettingsRow(
-                        icon = AppIcons.Folder,
-                        label = "所有文件访问",
-                        trailing = {
-                            if (hasAllFilesAccess) {
-                                StatusPillOk("已开启")
-                            } else {
-                                SmallAccentButton("去授权") {
-                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                                        val intent = Intent(
-                                            Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                                            Uri.parse("package:${context.packageName}")
-                                        )
-                                        runCatching { context.startActivity(intent) }.onFailure {
-                                            context.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
-                                        }
-                                    }
-                                }
-                            }
-                        }
                     )
 
                     RowDivider()
@@ -1174,214 +1406,34 @@ fun SettingsScreen(
 
                     RowDivider()
 
-                    // 日历与闹钟
-                    SettingsRow(
-                        icon = AppIcons.Calendar,
-                        label = "日历与闹钟",
-                        trailing = {
-                            if (hasCalendarAccess) {
-                                StatusPillOk("已开启")
-                            } else {
-                                SmallAccentButton("去授权") {
-                                    calendarPermLauncher.launch(
-                                        arrayOf(
-                                            Manifest.permission.READ_CALENDAR,
-                                            Manifest.permission.WRITE_CALENDAR
-                                        )
-                                    )
-                                }
-                            }
-                        }
-                    )
-
-                    RowDivider()
-
-                    // 通讯录
-                    SettingsRow(
-                        icon = AppIcons.Phone,
-                        label = "通讯录",
-                        trailing = {
-                            if (hasContactsAccess) {
-                                StatusPillOk("已开启")
-                            } else {
-                                SmallAccentButton(if (hasReadContactsOnly) "补写权限" else "去授权") {
-                                    contactsPermLauncher.launch(
-                                        arrayOf(
-                                            Manifest.permission.READ_CONTACTS,
-                                            Manifest.permission.WRITE_CONTACTS
-                                        )
-                                    )
-                                }
-                            }
-                        }
-                    )
-
-                    RowDivider()
-
-                    // 修改系统设置
-                    SettingsRow(
-                        icon = AppIcons.Sliders,
-                        label = "修改系统设置",
-                        trailing = {
-                            if (canWriteSettings) {
-                                StatusPillOk("已开启")
-                            } else {
-                                SmallAccentButton("去授权") {
-                                    runCatching {
-                                        context.startActivity(
-                                            Intent(
-                                                Settings.ACTION_MANAGE_WRITE_SETTINGS,
-                                                Uri.parse("package:${context.packageName}")
-                                            )
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    )
-
-                    RowDivider()
-
-                    // 勿扰模式
-                    SettingsRow(
-                        icon = AppIcons.Volume,
-                        label = "勿扰模式",
-                        trailing = {
-                            if (hasDndAccess) {
-                                StatusPillOk("已开启")
-                            } else {
-                                SmallAccentButton("去开启") {
-                                    runCatching {
-                                        context.startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
-                                    }
-                                }
-                            }
-                        }
-                    )
-
-                    RowDivider()
-
-                    // 后台保活
-                    SettingsRow(
-                        icon = AppIcons.AlarmClock,
-                        label = "后台保活",
-                        trailing = {
-                            if (ignoringBattery) {
-                                StatusPillOk("已开启")
-                            } else {
-                                SmallAccentButton("去开启") {
-                                    runCatching {
-                                        @Suppress("BatteryLife")
-                                        context.startActivity(
-                                            Intent(
-                                                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                                                Uri.parse("package:${context.packageName}")
-                                            )
-                                        )
-                                    }.onFailure {
-                                        runCatching {
-                                            context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    )
-
-                    RowDivider()
-
-                    // 位置信息
-                    SettingsRow(
-                        icon = AppIcons.Globe,
-                        label = "位置信息",
-                        trailing = {
-                            if (hasLocationAccess) {
-                                StatusPillOk("已开启")
-                            } else {
-                                SmallAccentButton("去授权") {
-                                    locationPermLauncher.launch(
-                                        arrayOf(
-                                            Manifest.permission.ACCESS_FINE_LOCATION,
-                                            Manifest.permission.ACCESS_COARSE_LOCATION
-                                        )
-                                    )
-                                }
-                            }
-                        }
-                    )
-
-                    RowDivider()
-
-                    // 直接拨号
-                    SettingsRow(
-                        icon = AppIcons.Phone,
-                        label = "直接拨号",
-                        trailing = {
-                            if (hasCallPhoneAccess) {
-                                StatusPillOk("已开启")
-                            } else {
-                                SmallAccentButton("去授权") {
-                                    callPhonePermLauncher.launch(Manifest.permission.CALL_PHONE)
-                                }
-                            }
-                        }
-                    )
-
-                    RowDivider()
-
-                    // 通知读取
-                    SettingsRow(
-                        icon = AppIcons.Info,
-                        label = "通知读取",
-                        trailing = {
-                            if (hasNotifListenerAccess) {
-                                StatusPillOk("已开启")
-                            } else {
-                                SmallAccentButton("去开启") {
-                                    runCatching {
-                                        context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-                                    }
-                                }
-                            }
-                        }
-                    )
-
-                    RowDivider()
-
-                    // 悬浮窗
+                    // 悬浮图标
                     SettingsRow(
                         icon = AppIcons.Overlay,
-                        label = "悬浮窗",
+                        label = "悬浮图标",
+                        subtitle = when {
+                            !canDrawOverlays -> "需先开启悬浮窗权限"
+                            settings.persistentFloatingIcon -> "常驻屏幕 · 侧拉贴边隐藏"
+                            else -> null
+                        },
                         trailing = {
-                            if (canDrawOverlays) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Text(
-                                        text = "预览",
-                                        fontSize = 12.sp,
-                                        color = colors.accentStrong,
-                                        modifier = Modifier
-                                            .clickable {
-                                                container.floatingOverlayManager.showPreview(8_000L)
-                                                statusMessage = "已显示悬浮窗预览"
-                                            }
-                                            .padding(horizontal = 4.dp, vertical = 2.dp)
-                                    )
-                                    StatusPillOk("已开启")
-                                }
-                            } else {
-                                SmallAccentButton("去授权") {
-                                    val intent = Intent(
-                                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                        Uri.parse("package:${context.packageName}")
-                                    )
-                                    runCatching { context.startActivity(intent) }.onFailure {
-                                        context.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION))
+                            PocketSwitch(
+                                checked = settings.persistentFloatingIcon,
+                                onCheckedChange = { enabled ->
+                                    if (enabled && !canDrawOverlays) {
+                                        statusMessage = "请先在系统权限中开启悬浮窗权限"
+                                        val intent = Intent(
+                                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                            Uri.parse("package:${context.packageName}")
+                                        )
+                                        runCatching { context.startActivity(intent) }.onFailure {
+                                            context.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION))
+                                        }
+                                    } else {
+                                        scope.launch { container.settingsPrefs.setPersistentFloatingIcon(enabled) }
+                                        container.floatingOverlayManager.setPersistentMode(enabled)
                                     }
                                 }
-                            }
+                            )
                         }
                     )
 
@@ -1517,7 +1569,13 @@ fun SettingsScreen(
                     SettingsRow(
                         icon = AppIcons.Check,
                         label = "隐私护盾",
-                        trailing = { StatusPillOk("已开启") }
+                        trailing = {
+                            if (ExecutionMode.fromKey(settings.executionMode) == ExecutionMode.UNRESTRICTED) {
+                                Text("已关闭", fontSize = 12.sp, color = colors.text3)
+                            } else {
+                                StatusPillOk("已开启")
+                            }
+                        }
                     )
 
                     RowDivider()
@@ -1573,37 +1631,6 @@ fun SettingsScreen(
                 }
             }
         }
-    }
-
-    if (showUnrestrictedDialog) {
-        AlertDialog(
-            onDismissRequest = { showUnrestrictedDialog = false },
-            containerColor = colors.surface,
-            title = { Text("开启无限制执行？", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = colors.text) },
-            text = {
-                Text(
-                    "全机工具将免弹窗执行，隐私项默认屏蔽、按提示词解锁。",
-                    fontSize = 13.sp,
-                    color = colors.text2
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        scope.launch { container.settingsPrefs.setExecutionMode(ExecutionMode.UNRESTRICTED) }
-                        statusMessage = "已解锁「4 档 · 无限制执行」（隐私护盾仍默认开启）。"
-                        showUnrestrictedDialog = false
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = colors.danger, contentColor = Color.White),
-                    shape = RoundedCornerShape(10.dp)
-                ) { Text("确认开启") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showUnrestrictedDialog = false }) {
-                    Text("取消", color = colors.text2)
-                }
-            }
-        )
     }
 
     if (showDownloadModelDialog) {
@@ -2386,12 +2413,28 @@ private fun ModelProfileDialog(
     )
 
     if (showModelPicker) {
+        val pickerCapabilities = remember(availableModels, baseUrl, type, supportsTools, supportsVision, maxContext) {
+            val fallback = ModelCapabilities(
+                supportsToolCalling = supportsTools,
+                supportsVision = supportsVision,
+                maxContextTokens = maxContext.toIntOrNull()?.coerceAtLeast(1_000) ?: 32_000
+            )
+            availableModels.associateWith { id ->
+                container.modelRouter.resolveCapabilitiesForModel(
+                    baseUrl = if (type == ProviderType.OPENAI_COMPATIBLE) baseUrl.trim() else null,
+                    modelId = id,
+                    type = type,
+                    fallback = fallback
+                )
+            }
+        }
         ModelPickerDialog(
             title = "选择模型",
             currentModelId = modelId,
             models = availableModels,
             isLoading = fetchingModels,
             errorMessage = modelFetchError,
+            modelCapabilities = pickerCapabilities,
             onRefresh = {
                 fetchingModels = true
                 modelFetchError = null
@@ -2408,6 +2451,12 @@ private fun ModelProfileDialog(
             },
             onSelect = { selected ->
                 modelId = selected
+                pickerCapabilities[selected]?.let { cap ->
+                    if (cap.isKnownModel) {
+                        maxContext = cap.maxContextTokens.toString()
+                        supportsVision = cap.supportsVision
+                    }
+                }
                 showModelPicker = false
             },
             onDismiss = { showModelPicker = false }

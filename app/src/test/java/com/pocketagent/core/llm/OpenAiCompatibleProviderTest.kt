@@ -25,7 +25,7 @@ class OpenAiCompatibleProviderTest {
 
     @After
     fun tearDown() {
-        server.shutdown()
+        runCatching { server.shutdown() }
     }
 
     @Test
@@ -353,7 +353,7 @@ class OpenAiCompatibleProviderTest {
                 .setResponseCode(200)
                 .setHeader("Content-Type", "text/event-stream")
                 .setChunkedBody(fullBody, firstChunk.toByteArray().size)
-                .throttleBody(firstChunk.toByteArray().size.toLong(), 5, TimeUnit.SECONDS)
+                .throttleBody(firstChunk.toByteArray().size.toLong(), 1, TimeUnit.SECONDS)
         )
         val profile = ModelProfile(
             id = "settle1",
@@ -432,5 +432,67 @@ class OpenAiCompatibleProviderTest {
         val err = events.filterIsInstance<LlmStreamEvent.Error>().single()
         assertEquals("CONFIG_ERROR", err.code)
         assertTrue(!err.retryable)
+    }
+
+    @Test
+    fun parseModelsMetadataResponse_extractsOpenRouterGeminiVllmAndEffortMetadata() {
+        val profile = ModelProfile(
+            id = "meta1",
+            name = "Meta",
+            type = ProviderType.OPENAI_COMPATIBLE,
+            baseUrl = "https://api.example.com/v1",
+            modelId = "test"
+        )
+        val provider = OpenAiCompatibleProvider(profile, apiKey = null, httpClient = OkHttpClient())
+        val raw = """
+            {
+              "data": [
+                {
+                  "id": "anthropic/claude-opus-4.6",
+                  "context_length": 200000,
+                  "top_provider": {"context_length": 200000},
+                  "supported_parameters": ["tools", "reasoning", "include_reasoning"],
+                  "architecture": {"input_modalities": ["text", "image"]},
+                  "supported_reasoning_efforts": ["off", "low", "medium", "high", "xhigh"]
+                },
+                {
+                  "id": "google/gemini-2.5-flash",
+                  "inputTokenLimit": 1048576,
+                  "thinking": true
+                },
+                {
+                  "id": "local/vllm-qwen3",
+                  "max_model_len": 131072,
+                  "capabilities": ["thinking", "tools", "vision"]
+                },
+                {
+                  "id": "plain-no-think",
+                  "context_window": 64000,
+                  "supports_reasoning": false
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsed = provider.parseModelsMetadataResponse(raw).associateBy { it.id }
+        val claude = parsed["anthropic/claude-opus-4.6"]!!
+        assertEquals(200_000, claude.contextLength)
+        assertEquals(true, claude.supportsReasoning)
+        assertEquals(listOf("none", "low", "medium", "high", "xhigh"), claude.supportedReasoningEfforts)
+        assertEquals(true, claude.supportsVision)
+        assertEquals(true, claude.supportsToolCalling)
+
+        val gemini = parsed["google/gemini-2.5-flash"]!!
+        assertEquals(1_048_576, gemini.contextLength)
+        assertEquals(true, gemini.supportsReasoning)
+
+        val vllm = parsed["local/vllm-qwen3"]!!
+        assertEquals(131_072, vllm.contextLength)
+        assertEquals(true, vllm.supportsReasoning)
+        assertEquals(true, vllm.supportsVision)
+        assertEquals(true, vllm.supportsToolCalling)
+
+        val plain = parsed["plain-no-think"]!!
+        assertEquals(64_000, plain.contextLength)
+        assertEquals(false, plain.supportsReasoning)
     }
 }

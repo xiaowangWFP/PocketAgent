@@ -81,8 +81,11 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.pocketagent.core.agent.ExecutionMode
+import com.pocketagent.core.llm.ContextWindowStop
+import com.pocketagent.core.llm.ModelCapabilityCatalog
 import com.pocketagent.core.llm.ModelProfile
 import com.pocketagent.core.llm.ProviderType
+import com.pocketagent.core.llm.ResolvedModelCapabilities
 import com.pocketagent.data.prefs.AppSettingsPrefs
 import com.pocketagent.ui.theme.AppIcons
 import com.pocketagent.ui.theme.PocketTheme
@@ -108,48 +111,44 @@ internal data class ReasoningStop(
 internal val ReasoningStops: List<ReasoningStop> = listOf(
     ReasoningStop(
         value = AppSettingsPrefs.REASONING_NONE,
-        shortLabel = "关",
+        shortLabel = "Off",
         headerLabel = "Off",
         description = "尽量跳过长思考，响应更快更省 Token"
     ),
     ReasoningStop(
         value = AppSettingsPrefs.REASONING_LOW,
-        shortLabel = "低",
+        shortLabel = "Low",
         headerLabel = "Low",
         description = "轻量推理，适合简单问答与查文件"
     ),
     ReasoningStop(
         value = AppSettingsPrefs.REASONING_MEDIUM,
-        shortLabel = "中",
+        shortLabel = "Medium",
         headerLabel = "Medium",
         description = "均衡速度与推理深度"
     ),
     ReasoningStop(
         value = AppSettingsPrefs.REASONING_HIGH,
-        shortLabel = "高",
+        shortLabel = "High",
         headerLabel = "High",
         description = "深度思考，适合复杂规划与多步任务"
     ),
     ReasoningStop(
         value = AppSettingsPrefs.REASONING_XHIGH,
-        shortLabel = "极高",
+        shortLabel = "Extra High",
         headerLabel = "Extra High",
         description = "最大推理预算（需服务端支持 xhigh）"
     )
 )
 
-internal val ContextWindowStops: List<Pair<Int, String>> = listOf(
-    0 to "自动",
-    4_000 to "4K",
-    8_000 to "8K",
-    16_000 to "16K",
-    32_000 to "32K",
-    64_000 to "64K",
-    128_000 to "128K"
-)
+internal fun supportedReasoningStops(supportedEfforts: List<String>): List<ReasoningStop> {
+    if (supportedEfforts.isEmpty()) return emptyList()
+    val set = supportedEfforts.toSet()
+    return ReasoningStops.filter { it.value in set }
+}
 
 internal fun reasoningShortLabel(effort: String): String =
-    ReasoningStops.firstOrNull { it.value == effort }?.shortLabel ?: "中"
+    ReasoningStops.firstOrNull { it.value == effort }?.shortLabel ?: "Medium"
 
 internal fun reasoningHeaderLabel(effort: String): String =
     ReasoningStops.firstOrNull { it.value == effort }?.headerLabel ?: "Medium"
@@ -166,11 +165,7 @@ internal fun formatCompactTokens(tokens: Int): String =
     if (tokens >= 1_000) String.format(Locale.US, "%.1fk", tokens / 1_000.0) else tokens.toString()
 
 internal fun formatWindowLimit(tokens: Int): String =
-    when {
-        tokens >= 1_000 && tokens % 1_000 == 0 -> "${tokens / 1_000}K"
-        tokens >= 1_000 -> String.format(Locale.US, "%.1fK", tokens / 1_000.0)
-        else -> tokens.toString()
-    }
+    ModelCapabilityCatalog.formatContextLimitLabel(tokens)
 
 @Composable
 fun ContextUsageRing(
@@ -218,19 +213,22 @@ fun ContextUsageRing(
 }
 
 @Composable
-fun LuminousReasoningSlider(
+internal fun LuminousReasoningSlider(
+    stops: List<ReasoningStop>,
     currentEffort: String,
     onSelectEffort: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    if (stops.isEmpty()) return
     val colors = PocketTheme.colors
     val haptics = LocalHapticFeedback.current
-    val maxIndex = ReasoningStops.lastIndex
-    val selectedIndex = ReasoningStops.indexOfFirst { it.value == currentEffort }.coerceAtLeast(0)
+    val maxIndex = stops.lastIndex
+    val selectedIndex = stops.indexOfFirst { it.value == currentEffort }.coerceAtLeast(0)
     val currentIndexState by rememberUpdatedState(selectedIndex)
     val onSelectState by rememberUpdatedState(onSelectEffort)
+    val stopsState by rememberUpdatedState(stops)
 
-    val targetFraction = selectedIndex.toFloat() / maxIndex.toFloat()
+    val targetFraction = if (maxIndex == 0) 1f else selectedIndex.toFloat() / maxIndex.toFloat()
     val animatedFraction by animateFloatAsState(
         targetValue = targetFraction,
         animationSpec = spring(
@@ -248,30 +246,34 @@ fun LuminousReasoningSlider(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(42.dp)
-                .pointerInput(maxIndex) {
+                .pointerInput(stops.size) {
                     fun pickAt(x: Float) {
+                        val curStops = stopsState
+                        if (curStops.size <= 1) return
                         val trackH = 38.dp.toPx()
                         val minX = trackH / 2f
                         val maxX = (size.width - minX).coerceAtLeast(minX + 1f)
                         val frac = ((x - minX) / (maxX - minX)).coerceIn(0f, 1f)
-                        val idx = (frac * maxIndex).roundToInt().coerceIn(0, maxIndex)
+                        val idx = (frac * curStops.lastIndex).roundToInt().coerceIn(0, curStops.lastIndex)
                         if (idx != currentIndexState) {
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onSelectState(ReasoningStops[idx].value)
+                            onSelectState(curStops[idx].value)
                         }
                     }
                     detectTapGestures { offset -> pickAt(offset.x) }
                 }
-                .pointerInput(maxIndex) {
+                .pointerInput(stops.size) {
                     fun pickAt(x: Float) {
+                        val curStops = stopsState
+                        if (curStops.size <= 1) return
                         val trackH = 38.dp.toPx()
                         val minX = trackH / 2f
                         val maxX = (size.width - minX).coerceAtLeast(minX + 1f)
                         val frac = ((x - minX) / (maxX - minX)).coerceIn(0f, 1f)
-                        val idx = (frac * maxIndex).roundToInt().coerceIn(0, maxIndex)
+                        val idx = (frac * curStops.lastIndex).roundToInt().coerceIn(0, curStops.lastIndex)
                         if (idx != currentIndexState) {
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onSelectState(ReasoningStops[idx].value)
+                            onSelectState(curStops[idx].value)
                         }
                     }
                     detectHorizontalDragGestures(
@@ -335,12 +337,20 @@ fun LuminousReasoningSlider(
 
                 // Subtle discrete stop tick dots along track
                 val dotColor = if (colors.isDark) Color.White.copy(alpha = 0.20f) else Color.Black.copy(alpha = 0.16f)
-                for (i in 0..maxIndex) {
-                    val tx = centerMinX + (i.toFloat() / maxIndex.toFloat()) * usableW
+                if (maxIndex > 0) {
+                    for (i in 0..maxIndex) {
+                        val tx = centerMinX + (i.toFloat() / maxIndex.toFloat()) * usableW
+                        drawCircle(
+                            color = dotColor,
+                            radius = 2.dp.toPx(),
+                            center = Offset(tx, h / 2f)
+                        )
+                    }
+                } else {
                     drawCircle(
                         color = dotColor,
                         radius = 2.dp.toPx(),
-                        center = Offset(tx, h / 2f)
+                        center = Offset(centerMaxX, h / 2f)
                     )
                 }
 
@@ -507,7 +517,7 @@ fun LuminousReasoningSlider(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            ReasoningStops.forEachIndexed { index, stop ->
+            stops.forEachIndexed { index, stop ->
                 val isSelected = index == selectedIndex
                 val labelColor = if (isSelected) {
                     reasoningTintColor(stop.value, colors.isDark).let { c ->
@@ -520,7 +530,10 @@ fun LuminousReasoningSlider(
                 }
                 Text(
                     text = stop.shortLabel,
-                    fontSize = 11.sp,
+                    fontSize = 10.5.sp,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
                     fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
                     color = labelColor,
                     textAlign = TextAlign.Center,
@@ -558,25 +571,32 @@ private fun DrawScope.drawFourPointGlint(center: Offset, radius: Float, alpha: F
 
 @Composable
 fun ContextLimitSlider(
+    stops: List<ContextWindowStop>,
     currentLimit: Int,
     onSelectLimit: (Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    if (stops.isEmpty()) return
     val colors = PocketTheme.colors
     val haptics = LocalHapticFeedback.current
-    val maxIndex = ContextWindowStops.lastIndex
-    val exactIndex = ContextWindowStops.indexOfFirst { it.first == currentLimit }
+    val maxIndex = stops.lastIndex
+    val exactIndex = if (currentLimit <= 0) {
+        stops.indexOfFirst { it.isMax }.takeIf { it >= 0 } ?: maxIndex
+    } else {
+        stops.indexOfFirst { !it.isMax && it.valueTokens == currentLimit }
+    }
     val closestIndex = if (exactIndex >= 0) {
         exactIndex
     } else {
-        ContextWindowStops.indices.minByOrNull { idx ->
-            kotlin.math.abs(ContextWindowStops[idx].first - currentLimit)
-        } ?: 0
+        stops.indices.minByOrNull { idx ->
+            kotlin.math.abs(stops[idx].displayTokens - currentLimit)
+        } ?: maxIndex
     }
     val currentIndexState by rememberUpdatedState(closestIndex)
     val onSelectState by rememberUpdatedState(onSelectLimit)
+    val stopsState by rememberUpdatedState(stops)
 
-    val targetFraction = closestIndex.toFloat() / maxIndex.toFloat()
+    val targetFraction = if (maxIndex == 0) 1f else closestIndex.toFloat() / maxIndex.toFloat()
     val animatedFraction by animateFloatAsState(
         targetValue = targetFraction,
         animationSpec = spring(
@@ -594,30 +614,34 @@ fun ContextLimitSlider(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(38.dp)
-                .pointerInput(maxIndex) {
+                .pointerInput(stops) {
                     fun pickAt(x: Float) {
+                        val curStops = stopsState
+                        if (curStops.size <= 1) return
                         val trackH = 34.dp.toPx()
                         val minX = trackH / 2f
                         val maxX = (size.width - minX).coerceAtLeast(minX + 1f)
                         val frac = ((x - minX) / (maxX - minX)).coerceIn(0f, 1f)
-                        val idx = (frac * maxIndex).roundToInt().coerceIn(0, maxIndex)
+                        val idx = (frac * curStops.lastIndex).roundToInt().coerceIn(0, curStops.lastIndex)
                         if (idx != currentIndexState) {
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onSelectState(ContextWindowStops[idx].first)
+                            onSelectState(curStops[idx].valueTokens)
                         }
                     }
                     detectTapGestures { offset -> pickAt(offset.x) }
                 }
-                .pointerInput(maxIndex) {
+                .pointerInput(stops) {
                     fun pickAt(x: Float) {
+                        val curStops = stopsState
+                        if (curStops.size <= 1) return
                         val trackH = 34.dp.toPx()
                         val minX = trackH / 2f
                         val maxX = (size.width - minX).coerceAtLeast(minX + 1f)
                         val frac = ((x - minX) / (maxX - minX)).coerceIn(0f, 1f)
-                        val idx = (frac * maxIndex).roundToInt().coerceIn(0, maxIndex)
+                        val idx = (frac * curStops.lastIndex).roundToInt().coerceIn(0, curStops.lastIndex)
                         if (idx != currentIndexState) {
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onSelectState(ContextWindowStops[idx].first)
+                            onSelectState(curStops[idx].valueTokens)
                         }
                     }
                     detectHorizontalDragGestures(
@@ -654,13 +678,15 @@ fun ContextLimitSlider(
                 )
 
                 val dotColor = if (colors.isDark) Color.White.copy(alpha = 0.20f) else Color.Black.copy(alpha = 0.16f)
-                for (i in 0..maxIndex) {
-                    val tx = centerMinX + (i.toFloat() / maxIndex.toFloat()) * usableW
-                    drawCircle(
-                        color = dotColor,
-                        radius = 1.8.dp.toPx(),
-                        center = Offset(tx, h / 2f)
-                    )
+                if (maxIndex > 0) {
+                    for (i in 0..maxIndex) {
+                        val tx = centerMinX + (i.toFloat() / maxIndex.toFloat()) * usableW
+                        drawCircle(
+                            color = dotColor,
+                            radius = 1.8.dp.toPx(),
+                            center = Offset(tx, h / 2f)
+                        )
+                    }
                 }
 
                 val fillPath = Path().apply {
@@ -716,11 +742,13 @@ fun ContextLimitSlider(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            ContextWindowStops.forEachIndexed { index, (tokens, label) ->
+            stops.forEachIndexed { index, stop ->
                 val isSelected = exactIndex == index
+                val tickLabel = if (stop.isMax) "最大 ${stop.label}" else stop.label
                 Text(
-                    text = label,
-                    fontSize = 10.5.sp,
+                    text = tickLabel,
+                    fontSize = 11.sp,
+                    maxLines = 1,
                     fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
                     color = if (isSelected) colors.accentStrong else colors.text3,
                     textAlign = TextAlign.Center,
@@ -729,7 +757,7 @@ fun ContextLimitSlider(
                         .clip(RoundedCornerShape(6.dp))
                         .clickable {
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onSelectLimit(tokens)
+                            onSelectLimit(stop.valueTokens)
                         }
                         .padding(vertical = 2.dp)
                 )
@@ -744,6 +772,8 @@ fun ComposerControlsPopoverOverlay(
     composerHeightDp: Dp,
     profiles: List<ModelProfile>,
     activeProfile: ModelProfile?,
+    activeCapabilities: ResolvedModelCapabilities?,
+    profileCapabilities: Map<String, ResolvedModelCapabilities>,
     currentEffort: String,
     currentContextLimit: Int,
     usedContextTokens: Int,
@@ -843,6 +873,8 @@ fun ComposerControlsPopoverOverlay(
                             ModelAndReasoningPopoverBody(
                                 profiles = profiles,
                                 activeProfile = activeProfile,
+                                activeCapabilities = activeCapabilities,
+                                profileCapabilities = profileCapabilities,
                                 currentEffort = currentEffort,
                                 onSelectProfile = onSelectProfile,
                                 onPickModel = onPickModel,
@@ -853,7 +885,9 @@ fun ComposerControlsPopoverOverlay(
                         ComposerPopover.CONTEXT_WINDOW -> {
                             ContextWindowPopoverBody(
                                 currentContextLimit = currentContextLimit,
-                                modelMaxTokens = activeProfile?.capabilities?.maxContextTokens ?: 32_000,
+                                modelMaxTokens = activeCapabilities?.maxContextTokens
+                                    ?: activeProfile?.capabilities?.maxContextTokens
+                                    ?: 32_000,
                                 usedContextTokens = usedContextTokens,
                                 effectiveContextLimit = effectiveContextLimit,
                                 latestCacheHitPct = latestCacheHitPct,
@@ -885,6 +919,8 @@ fun ComposerControlsPopoverOverlay(
 private fun ModelAndReasoningPopoverBody(
     profiles: List<ModelProfile>,
     activeProfile: ModelProfile?,
+    activeCapabilities: ResolvedModelCapabilities?,
+    profileCapabilities: Map<String, ResolvedModelCapabilities>,
     currentEffort: String,
     onSelectProfile: (ModelProfile) -> Unit,
     onPickModel: (ModelProfile) -> Unit,
@@ -894,6 +930,13 @@ private fun ModelAndReasoningPopoverBody(
     val colors = PocketTheme.colors
     val dividerColor = if (colors.isDark) Color(0xFF2E2E36) else colors.borderSoft
     val isActiveOnline = activeProfile != null && activeProfile.type != ProviderType.LOCAL_ON_DEVICE
+    val supportedEfforts = activeCapabilities?.supportedReasoningEfforts
+        ?: if (isActiveOnline) ModelCapabilityCatalog.ALL_EFFORTS else emptyList()
+    val visibleStops = supportedReasoningStops(supportedEfforts)
+    val effectiveEffort = ModelCapabilityCatalog.resolveEffectiveReasoningEffort(
+        requested = currentEffort,
+        supportedEfforts = supportedEfforts
+    )
 
     Column(
         modifier = Modifier
@@ -1014,12 +1057,28 @@ private fun ModelAndReasoningPopoverBody(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f, fill = false)
                             )
-                            if (profile.isActive) {
+                            if (profile.isActive && effectiveEffort != null) {
                                 Text(
-                                    text = reasoningShortLabel(currentEffort),
+                                    text = reasoningShortLabel(effectiveEffort),
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = reasoningTintColor(currentEffort, colors.isDark)
+                                    color = reasoningTintColor(effectiveEffort, colors.isDark)
+                                )
+                            }
+                            val resolvedCtx = profileCapabilities[profile.id]?.maxContextTokens
+                                ?: profile.capabilities.maxContextTokens
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(colors.surface2)
+                                    .padding(horizontal = 4.dp, vertical = 1.dp)
+                            ) {
+                                Text(
+                                    text = formatWindowLimit(resolvedCtx),
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = colors.text3
                                 )
                             }
                             Box(
@@ -1085,38 +1144,41 @@ private fun ModelAndReasoningPopoverBody(
             }
         }
 
-        HorizontalDivider(thickness = 1.dp, color = dividerColor)
+        if (visibleStops.isNotEmpty() && effectiveEffort != null) {
+            HorizontalDivider(thickness = 1.dp, color = dividerColor)
 
-        // Luminous Reasoning Effort Slider section
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 2.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+            // Luminous Reasoning Effort Slider section (only shows model-supported tiers)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 2.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text(
-                    text = "推理等级",
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = colors.text
-                )
-                Text(
-                    text = reasoningHeaderLabel(currentEffort),
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = reasoningTintColor(currentEffort, colors.isDark)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "推理等级",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = colors.text
+                    )
+                    Text(
+                        text = reasoningHeaderLabel(effectiveEffort),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = reasoningTintColor(effectiveEffort, colors.isDark)
+                    )
+                }
+                LuminousReasoningSlider(
+                    stops = visibleStops,
+                    currentEffort = effectiveEffort,
+                    onSelectEffort = onSelectEffort
                 )
             }
-            LuminousReasoningSlider(
-                currentEffort = currentEffort,
-                onSelectEffort = onSelectEffort
-            )
         }
     }
 }
@@ -1380,7 +1442,11 @@ private fun ContextWindowPopoverBody(
             }
         }
 
+        val windowStops = remember(modelMaxTokens) {
+            ModelCapabilityCatalog.buildContextWindowStops(modelMaxTokens)
+        }
         ContextLimitSlider(
+            stops = windowStops,
             currentLimit = currentContextLimit,
             onSelectLimit = onSelectLimit
         )
@@ -1394,7 +1460,7 @@ private fun ContextWindowPopoverBody(
             OutlinedTextField(
                 value = customDraft,
                 onValueChange = { s -> customDraft = s.filter { it.isDigit() } },
-                label = { Text("自定义上限（≥ 2000）", fontSize = 12.sp) },
+                label = { Text("自定义上限（≥ ${AppSettingsPrefs.MIN_CONTEXT_LIMIT_TOKENS}）", fontSize = 12.sp) },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 shape = RoundedCornerShape(10.dp),

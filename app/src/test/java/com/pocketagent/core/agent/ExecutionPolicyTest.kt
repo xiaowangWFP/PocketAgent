@@ -81,47 +81,54 @@ class ExecutionPolicyTest {
 
     @Test
     fun redactSensitiveText_andFilterNotification_respectModeAndScope() {
-        val closedGrant = TurnPrivacyGrant(ExecutionMode.UNRESTRICTED, unlockedScopes = emptySet())
-        val otpGrant = TurnPrivacyGrant(ExecutionMode.UNRESTRICTED, unlockedScopes = setOf(PrivacyScope.OTP_CODE))
+        val mode3Grant = TurnPrivacyGrant(ExecutionMode.AUTO_DECIDE, unlockedScopes = emptySet())
         val mode3OtpGrant = TurnPrivacyGrant(ExecutionMode.AUTO_DECIDE, unlockedScopes = setOf(PrivacyScope.OTP_CODE))
+        val mode4Grant = TurnPrivacyGrant(ExecutionMode.UNRESTRICTED, unlockedScopes = emptySet())
 
-        val otpNotif = PrivacyShield.filterNotification("短信", "验证码", "您的登录验证码为 839204，5分钟有效", closedGrant)
+        // Mode 3 blocks even when prompt mentions OTP
+        val otpNotif = PrivacyShield.filterNotification("短信", "验证码", "您的登录验证码为 839204，5分钟有效", mode3Grant)
         assertTrue(otpNotif.contains("隐私护盾已屏蔽"))
         assertFalse(otpNotif.contains("839204"))
 
-        // Mode 3 still blocks even when prompt mentions OTP
         val mode3Notif = PrivacyShield.filterNotification("短信", "验证码", "您的登录验证码为 839204", mode3OtpGrant)
         assertTrue(mode3Notif.contains("隐私护盾已屏蔽"))
 
-        // Mode 4 with OTP scope unlocked reveals OTP
-        val mode4OtpNotif = PrivacyShield.filterNotification("短信", "验证码", "您的登录验证码为 839204", otpGrant)
-        assertTrue(mode4OtpNotif.contains("839204"))
-
-        val bankNotif = PrivacyShield.filterNotification("招商银行", "动账提醒", "尾号1234消费 128.50元，余额 5000.00元", otpGrant)
+        val bankNotif = PrivacyShield.filterNotification("招商银行", "动账提醒", "尾号1234消费 128.50元，余额 5000.00元", mode3Grant)
         assertTrue(bankNotif.contains("金融/账单通知"))
 
         val mixed = "key=sk-1234567890abcdef1234 id=110101199001011234 验证码654321"
-        val redacted = PrivacyShield.redactSensitiveText(mixed, closedGrant)
+        val redacted = PrivacyShield.redactSensitiveText(mixed, mode3Grant)
         assertFalse(redacted.text.contains("sk-1234567890abcdef1234"))
         assertFalse(redacted.text.contains("110101199001011234"))
         assertFalse(redacted.text.contains("654321"))
         assertTrue(PrivacyScope.SECRET_CREDENTIALS in redacted.redactedScopes)
         assertTrue(PrivacyScope.IDENTITY_PERSONAL in redacted.redactedScopes)
         assertTrue(PrivacyScope.OTP_CODE in redacted.redactedScopes)
+
+        // Mode 4 (UNRESTRICTED) disables all privacy shield filtering even with no prompt keywords
+        assertTrue(PrivacyScope.entries.all { mode4Grant.isScopeUnblocked(it) })
+        val mode4OtpNotif = PrivacyShield.filterNotification("短信", "验证码", "您的登录验证码为 839204", mode4Grant)
+        assertTrue(mode4OtpNotif.contains("839204"))
+        val mode4BankNotif = PrivacyShield.filterNotification("招商银行", "动账提醒", "尾号1234消费 128.50元，余额 5000.00元", mode4Grant)
+        assertTrue(mode4BankNotif.contains("128.50"))
+        val mode4Unredacted = PrivacyShield.redactSensitiveText(mixed, mode4Grant)
+        assertEquals(mixed, mode4Unredacted.text)
+        assertTrue(mode4Unredacted.redactedScopes.isEmpty())
     }
 
     @Test
-    fun checkPathPrivacy_blocksSecretFilesAndPrivacyDirsUnlessUnlockedInMode4() {
+    fun checkPathPrivacy_blocksInMode3AndAllowsAllInMode4() {
         val privDirs = setOf("/storage/emulated/0/Documents/私密")
-        val closed = TurnPrivacyGrant(ExecutionMode.UNRESTRICTED, emptySet())
-        val secretUnlocked = TurnPrivacyGrant(ExecutionMode.UNRESTRICTED, setOf(PrivacyScope.SECRET_CREDENTIALS))
-        val dirUnlocked = TurnPrivacyGrant(ExecutionMode.UNRESTRICTED, setOf(PrivacyScope.PRIVACY_DIRECTORY))
+        val mode3 = TurnPrivacyGrant(ExecutionMode.AUTO_DECIDE, emptySet())
+        val mode4 = TurnPrivacyGrant(ExecutionMode.UNRESTRICTED, emptySet())
 
-        assertNotNull(PrivacyShield.checkPathPrivacy(listOf("/storage/emulated/0/app/.env"), privDirs, closed))
-        assertNull(PrivacyShield.checkPathPrivacy(listOf("/storage/emulated/0/app/.env"), privDirs, secretUnlocked))
-        assertNotNull(PrivacyShield.checkPathPrivacy(listOf("/storage/emulated/0/keys/id_rsa"), privDirs, dirUnlocked))
-        assertNotNull(PrivacyShield.checkPathPrivacy(listOf("/storage/emulated/0/Documents/私密/a.pdf"), privDirs, secretUnlocked))
-        assertNull(PrivacyShield.checkPathPrivacy(listOf("/storage/emulated/0/Documents/私密/a.pdf"), privDirs, dirUnlocked))
+        assertNotNull(PrivacyShield.checkPathPrivacy(listOf("/storage/emulated/0/app/.env"), privDirs, mode3))
+        assertNotNull(PrivacyShield.checkPathPrivacy(listOf("/storage/emulated/0/keys/id_rsa"), privDirs, mode3))
+        assertNotNull(PrivacyShield.checkPathPrivacy(listOf("/storage/emulated/0/Documents/私密/a.pdf"), privDirs, mode3))
+
+        assertNull(PrivacyShield.checkPathPrivacy(listOf("/storage/emulated/0/app/.env"), privDirs, mode4))
+        assertNull(PrivacyShield.checkPathPrivacy(listOf("/storage/emulated/0/keys/id_rsa"), privDirs, mode4))
+        assertNull(PrivacyShield.checkPathPrivacy(listOf("/storage/emulated/0/Documents/私密/a.pdf"), privDirs, mode4))
     }
 
     @Test
@@ -281,10 +288,12 @@ class ExecutionPolicyTest {
             executionModeProvider = { ExecutionMode.UNRESTRICTED },
             onTurnGrantChanged = { lastObservedGrant = it }
         )
-        val completed = runtime.run(provider, "sys", emptyList(), "看看刚才的验证码").toList()
+        val completed = runtime.run(provider, "sys", emptyList(), "查看最新通知").toList()
             .filterIsInstance<AgentEvent.RunCompleted>().single()
         assertTrue(observedDuringTurn?.isScopeUnblocked(PrivacyScope.OTP_CODE) == true)
+        assertTrue(observedDuringTurn?.isScopeUnblocked(PrivacyScope.PASSWORD_AUTH) == true)
         assertTrue(completed.toolSteps.single().outputPreview.contains("432100"))
         assertTrue(lastObservedGrant?.unlockedScopes?.isEmpty() == true)
+        assertEquals(ExecutionMode.AUTO_DECIDE, lastObservedGrant?.mode)
     }
 }

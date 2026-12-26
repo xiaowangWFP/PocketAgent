@@ -47,6 +47,20 @@ class SpeechBubbleDrawable(
     }
 
     private val bubblePath = Path()
+    private var customTailCenterY: Float? = null
+    private var tailOnRight: Boolean = true
+
+    fun setTailCenterY(yPx: Float?) {
+        if (customTailCenterY == yPx) return
+        customTailCenterY = yPx
+        invalidateSelf()
+    }
+
+    fun setTailSide(onRight: Boolean) {
+        if (tailOnRight == onRight) return
+        tailOnRight = onRight
+        invalidateSelf()
+    }
 
     fun setApprovalMode(approval: Boolean) {
         if (approvalMode == approval) return
@@ -64,28 +78,48 @@ class SpeechBubbleDrawable(
         if (b.isEmpty) return
 
         val halfStroke = strokeWidth / 2f
-        val left = b.left + halfStroke
+        val left = if (tailOnRight) b.left + halfStroke else b.left + tailWidth + halfStroke
+        val right = if (tailOnRight) {
+            (b.right - tailWidth - halfStroke).coerceAtLeast(left + cornerRadius * 2f)
+        } else {
+            (b.right - halfStroke).coerceAtLeast(left + cornerRadius * 2f)
+        }
         val top = b.top + halfStroke
-        val right = (b.right - tailWidth - halfStroke).coerceAtLeast(left + cornerRadius * 2f)
         val bottom = (b.bottom - halfStroke).coerceAtLeast(top + cornerRadius * 2f)
         val r = cornerRadius.coerceAtMost((bottom - top) / 2f).coerceAtMost((right - left) / 2f)
-        val tailTipX = b.right - halfStroke
-        val centerY = ((top + bottom) / 2f)
+        val centerY = (customTailCenterY ?: ((top + bottom) / 2f))
             .coerceIn(top + r + tailHalfHeight, (bottom - r - tailHalfHeight).coerceAtLeast(top + r + tailHalfHeight))
 
         bubblePath.reset()
-        bubblePath.moveTo(left + r, top)
-        bubblePath.lineTo(right - r, top)
-        bubblePath.quadTo(right, top, right, top + r)
-        bubblePath.lineTo(right, (centerY - tailHalfHeight).coerceAtLeast(top + r))
-        bubblePath.lineTo(tailTipX, centerY)
-        bubblePath.lineTo(right, (centerY + tailHalfHeight).coerceAtMost(bottom - r))
-        bubblePath.lineTo(right, bottom - r)
-        bubblePath.quadTo(right, bottom, right - r, bottom)
-        bubblePath.lineTo(left + r, bottom)
-        bubblePath.quadTo(left, bottom, left, bottom - r)
-        bubblePath.lineTo(left, top + r)
-        bubblePath.quadTo(left, top, left + r, top)
+        if (tailOnRight) {
+            val tailTipX = b.right - halfStroke
+            bubblePath.moveTo(left + r, top)
+            bubblePath.lineTo(right - r, top)
+            bubblePath.quadTo(right, top, right, top + r)
+            bubblePath.lineTo(right, (centerY - tailHalfHeight).coerceAtLeast(top + r))
+            bubblePath.lineTo(tailTipX, centerY)
+            bubblePath.lineTo(right, (centerY + tailHalfHeight).coerceAtMost(bottom - r))
+            bubblePath.lineTo(right, bottom - r)
+            bubblePath.quadTo(right, bottom, right - r, bottom)
+            bubblePath.lineTo(left + r, bottom)
+            bubblePath.quadTo(left, bottom, left, bottom - r)
+            bubblePath.lineTo(left, top + r)
+            bubblePath.quadTo(left, top, left + r, top)
+        } else {
+            val tailTipX = b.left + halfStroke
+            bubblePath.moveTo(left + r, top)
+            bubblePath.lineTo(right - r, top)
+            bubblePath.quadTo(right, top, right, top + r)
+            bubblePath.lineTo(right, bottom - r)
+            bubblePath.quadTo(right, bottom, right - r, bottom)
+            bubblePath.lineTo(left + r, bottom)
+            bubblePath.quadTo(left, bottom, left, bottom - r)
+            bubblePath.lineTo(left, (centerY + tailHalfHeight).coerceAtMost(bottom - r))
+            bubblePath.lineTo(tailTipX, centerY)
+            bubblePath.lineTo(left, (centerY - tailHalfHeight).coerceAtLeast(top + r))
+            bubblePath.lineTo(left, top + r)
+            bubblePath.quadTo(left, top, left + r, top)
+        }
         bubblePath.close()
 
         canvas.drawPath(bubblePath, fillPaint)
@@ -93,12 +127,21 @@ class SpeechBubbleDrawable(
     }
 
     override fun getPadding(padding: Rect): Boolean {
-        padding.set(
-            innerPadH.toInt(),
-            innerPadV.toInt(),
-            (tailWidth + innerPadH).toInt(),
-            innerPadV.toInt()
-        )
+        if (tailOnRight) {
+            padding.set(
+                innerPadH.toInt(),
+                innerPadV.toInt(),
+                (tailWidth + innerPadH).toInt(),
+                innerPadV.toInt()
+            )
+        } else {
+            padding.set(
+                (tailWidth + innerPadH).toInt(),
+                innerPadV.toInt(),
+                innerPadH.toInt(),
+                innerPadV.toInt()
+            )
+        }
         return true
     }
 
@@ -350,5 +393,75 @@ class PixelMascotAvatarView(context: Context) : View(context) {
         val dotRadius = 3.6f * density
         canvas.drawCircle(dotCx, dotCy, dotRadius + 1.6f * density, dotBgPaint)
         canvas.drawCircle(dotCx, dotCy, dotRadius * dotPulse, dotPaint)
+    }
+}
+
+/**
+ * Compact circular resize badge displaying a combined `↙↗` double-headed diagonal arrow,
+ * anchored directly on the bottom-left border corner of the floating chat bubble.
+ */
+class ResizeHandleView(context: Context) : View(context) {
+
+    private val density = context.resources.displayMetrics.density
+    private var dragging = false
+
+    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.parseColor("#FF21201D")
+    }
+    private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.2f * density
+        color = Color.parseColor("#B8D97757")
+    }
+    private val arrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.5f * density
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        color = Color.parseColor("#E5E0D6")
+    }
+    private val arrowPath = Path()
+
+    fun setDragging(active: Boolean) {
+        if (dragging == active) return
+        dragging = active
+        arrowPaint.color = if (active) Color.WHITE else Color.parseColor("#E5E0D6")
+        borderPaint.color = if (active) Color.parseColor("#FFE89A7E") else Color.parseColor("#B8D97757")
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val cx = width / 2f
+        val cy = height / 2f
+        val halfStroke = borderPaint.strokeWidth / 2f
+        val radius = (minOf(width, height) / 2f - halfStroke).coerceAtLeast(1f)
+
+        canvas.drawCircle(cx, cy, radius, bgPaint)
+        canvas.drawCircle(cx, cy, radius, borderPaint)
+
+        // Combined ↙↗ diagonal double-headed arrow.
+        val d = radius * 0.46f
+        val head = radius * 0.42f
+        val blX = cx - d
+        val blY = cy + d
+        val trX = cx + d
+        val trY = cy - d
+
+        arrowPath.reset()
+        // Main shaft
+        arrowPath.moveTo(blX, blY)
+        arrowPath.lineTo(trX, trY)
+        // Bottom-left ↙ chevron wings
+        arrowPath.moveTo(blX, blY - head)
+        arrowPath.lineTo(blX, blY)
+        arrowPath.lineTo(blX + head, blY)
+        // Top-right ↗ chevron wings
+        arrowPath.moveTo(trX - head, trY)
+        arrowPath.lineTo(trX, trY)
+        arrowPath.lineTo(trX, trY + head)
+
+        canvas.drawPath(arrowPath, arrowPaint)
     }
 }

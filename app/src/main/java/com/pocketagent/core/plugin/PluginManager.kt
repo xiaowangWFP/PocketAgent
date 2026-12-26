@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Environment
 import com.pocketagent.data.prefs.SecurePrefs
 import com.pocketagent.tools.AgentTool
+import com.pocketagent.tools.ToolResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -11,6 +12,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import okhttp3.OkHttpClient
 import java.io.File
 import java.util.UUID
@@ -42,6 +44,8 @@ class PluginManager(
         }
     }
 
+    private val lock = Any()
+
     private val _state = MutableStateFlow(loadFromDisk())
     val state: StateFlow<PluginRegistryState> = _state.asStateFlow()
 
@@ -58,34 +62,40 @@ class PluginManager(
         }.getOrDefault(PluginRegistryState())
     }
 
-    private fun saveToDisk(newState: PluginRegistryState) {
+    private fun saveToDiskLocked(newState: PluginRegistryState) {
         runCatching {
             storageFile.parentFile?.mkdirs()
+            val serialized = json.encodeToString(newState)
             val tmp = File(storageFile.parentFile, "${storageFile.name}.tmp")
-            tmp.writeText(json.encodeToString(newState), Charsets.UTF_8)
-            if (storageFile.exists()) storageFile.delete()
-            tmp.renameTo(storageFile)
+            tmp.writeText(serialized, Charsets.UTF_8)
+            if (storageFile.exists() && !tmp.renameTo(storageFile)) {
+                storageFile.writeText(serialized, Charsets.UTF_8)
+                tmp.delete()
+            } else if (!storageFile.exists() && !tmp.renameTo(storageFile)) {
+                storageFile.writeText(serialized, Charsets.UTF_8)
+                tmp.delete()
+            }
         }
         _state.value = newState
     }
 
     // --- Skills ---
 
-    fun saveSkill(skill: SkillPlugin) {
+    fun saveSkill(skill: SkillPlugin) = synchronized(lock) {
         val current = _state.value
         val updated = current.skills.filterNot { it.id == skill.id } + skill.copy(updatedAt = System.currentTimeMillis())
-        saveToDisk(current.copy(skills = updated.sortedBy { it.name.lowercase() }))
+        saveToDiskLocked(current.copy(skills = updated.sortedBy { it.name.lowercase() }))
     }
 
-    fun toggleSkill(skillId: String, enabled: Boolean) {
+    fun toggleSkill(skillId: String, enabled: Boolean) = synchronized(lock) {
         val current = _state.value
         val updated = current.skills.map { if (it.id == skillId) it.copy(enabled = enabled) else it }
-        saveToDisk(current.copy(skills = updated))
+        saveToDiskLocked(current.copy(skills = updated))
     }
 
-    fun deleteSkill(skillId: String) {
+    fun deleteSkill(skillId: String) = synchronized(lock) {
         val current = _state.value
-        saveToDisk(current.copy(skills = current.skills.filterNot { it.id == skillId }))
+        saveToDiskLocked(current.copy(skills = current.skills.filterNot { it.id == skillId }))
     }
 
     fun importSkillFromMarkdown(
@@ -156,7 +166,7 @@ class PluginManager(
 
     // --- MCP Servers ---
 
-    fun saveMcpServer(server: McpServerPlugin, newAuthSecret: String?) {
+    fun saveMcpServer(server: McpServerPlugin, newAuthSecret: String?) = synchronized(lock) {
         val secretRef = server.authSecretRef?.takeIf { it.isNotBlank() } ?: "plugin_mcp_${server.id}"
         if (newAuthSecret != null) {
             if (newAuthSecret.isBlank()) {
@@ -168,22 +178,22 @@ class PluginManager(
         val storedRef = if (securePrefs.hasSecret(secretRef)) secretRef else null
         val current = _state.value
         val updated = current.mcpServers.filterNot { it.id == server.id } + server.copy(authSecretRef = storedRef)
-        saveToDisk(current.copy(mcpServers = updated.sortedBy { it.name.lowercase() }))
+        saveToDiskLocked(current.copy(mcpServers = updated.sortedBy { it.name.lowercase() }))
     }
 
-    fun toggleMcpServer(serverId: String, enabled: Boolean) {
+    fun toggleMcpServer(serverId: String, enabled: Boolean) = synchronized(lock) {
         val current = _state.value
         val updated = current.mcpServers.map { if (it.id == serverId) it.copy(enabled = enabled) else it }
-        saveToDisk(current.copy(mcpServers = updated))
+        saveToDiskLocked(current.copy(mcpServers = updated))
     }
 
-    fun deleteMcpServer(serverId: String) {
+    fun deleteMcpServer(serverId: String) = synchronized(lock) {
         val current = _state.value
         val target = current.mcpServers.firstOrNull { it.id == serverId }
         if (target?.authSecretRef != null) {
             securePrefs.removeSecret(target.authSecretRef)
         }
-        saveToDisk(current.copy(mcpServers = current.mcpServers.filterNot { it.id == serverId }))
+        saveToDiskLocked(current.copy(mcpServers = current.mcpServers.filterNot { it.id == serverId }))
     }
 
     suspend fun syncMcpServer(serverId: String): Result<List<McpToolSchema>> {
@@ -204,31 +214,33 @@ class PluginManager(
         }
         val res = mcpClient.listTools(server, secret)
         if (persistResult) {
-            val current = _state.value
-            val updated = current.mcpServers.map { existing ->
-                if (existing.id == server.id) {
-                    res.fold(
-                        onSuccess = { tools ->
-                            existing.copy(
-                                cachedTools = tools,
-                                lastSyncAt = System.currentTimeMillis(),
-                                lastError = null
-                            )
-                        },
-                        onFailure = { err ->
-                            existing.copy(lastError = err.message ?: "同步失败")
-                        }
-                    )
-                } else existing
+            synchronized(lock) {
+                val current = _state.value
+                val updated = current.mcpServers.map { existing ->
+                    if (existing.id == server.id) {
+                        res.fold(
+                            onSuccess = { tools ->
+                                existing.copy(
+                                    cachedTools = tools,
+                                    lastSyncAt = System.currentTimeMillis(),
+                                    lastError = null
+                                )
+                            },
+                            onFailure = { err ->
+                                existing.copy(lastError = err.message ?: "同步失败")
+                            }
+                        )
+                    } else existing
+                }
+                saveToDiskLocked(current.copy(mcpServers = updated))
             }
-            saveToDisk(current.copy(mcpServers = updated))
         }
         return res
     }
 
     // --- HTTP Services ---
 
-    fun saveHttpService(service: HttpServicePlugin, newAuthSecret: String?) {
+    fun saveHttpService(service: HttpServicePlugin, newAuthSecret: String?) = synchronized(lock) {
         val secretRef = service.authSecretRef?.takeIf { it.isNotBlank() } ?: "plugin_http_${service.id}"
         if (newAuthSecret != null) {
             if (newAuthSecret.isBlank()) {
@@ -244,22 +256,41 @@ class PluginManager(
             toolSlug = slug,
             authSecretRef = storedRef
         )
-        saveToDisk(current.copy(httpServices = updated.sortedBy { it.name.lowercase() }))
+        saveToDiskLocked(current.copy(httpServices = updated.sortedBy { it.name.lowercase() }))
     }
 
-    fun toggleHttpService(serviceId: String, enabled: Boolean) {
+    fun toggleHttpService(serviceId: String, enabled: Boolean) = synchronized(lock) {
         val current = _state.value
         val updated = current.httpServices.map { if (it.id == serviceId) it.copy(enabled = enabled) else it }
-        saveToDisk(current.copy(httpServices = updated))
+        saveToDiskLocked(current.copy(httpServices = updated))
     }
 
-    fun deleteHttpService(serviceId: String) {
+    fun deleteHttpService(serviceId: String) = synchronized(lock) {
         val current = _state.value
         val target = current.httpServices.firstOrNull { it.id == serviceId }
         if (target?.authSecretRef != null) {
             securePrefs.removeSecret(target.authSecretRef)
         }
-        saveToDisk(current.copy(httpServices = current.httpServices.filterNot { it.id == serviceId }))
+        saveToDiskLocked(current.copy(httpServices = current.httpServices.filterNot { it.id == serviceId }))
+    }
+
+    suspend fun testHttpServiceDirect(
+        service: HttpServicePlugin,
+        authSecretOverride: String?,
+        sampleArgs: JsonObject
+    ): ToolResult {
+        val secret = if (!authSecretOverride.isNullOrBlank()) {
+            authSecretOverride.trim()
+        } else {
+            securePrefs.getSecret(service.authSecretRef)
+        }
+        val tool = HttpServiceBridgedTool(
+            service = service,
+            name = SkillMarkdownParser.sanitizeToolName("ext", service.toolSlug.ifBlank { service.name }),
+            httpClient = httpClient,
+            authSecretProvider = { secret }
+        )
+        return tool.execute(sampleArgs, approvedSelection = null)
     }
 
     fun hasSecret(secretRef: String?): Boolean = securePrefs.hasSecret(secretRef)

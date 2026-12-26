@@ -168,7 +168,7 @@ class HttpServiceBridgedTool(
                     pluginJson.parseToJsonElement(service.extraHeadersJson).jsonObject
                 }.getOrNull()
                 extraObj?.forEach { (k, v) ->
-                    val value = v.jsonPrimitive.contentOrNull
+                    val value = (v as? JsonPrimitive)?.contentOrNull
                     if (k.isNotBlank() && !value.isNullOrBlank()) {
                         reqBuilder.header(k.trim(), value.trim())
                     }
@@ -185,10 +185,11 @@ class HttpServiceBridgedTool(
                 reqBuilder.header(headerName, headerVal)
             }
 
+            val baseHttpUrl = substitutedUrl.toHttpUrlOrNull()
+                ?: return@withContext ToolResult(false, "无效的 URL：$substitutedUrl")
+
             when (method) {
                 "GET", "DELETE" -> {
-                    val baseHttpUrl = substitutedUrl.toHttpUrlOrNull()
-                        ?: return@withContext ToolResult(false, "无效的 URL：$substitutedUrl")
                     val urlBuilder = baseHttpUrl.newBuilder()
                     for ((k, v) in args) {
                         if (k in usedKeys) continue
@@ -199,11 +200,11 @@ class HttpServiceBridgedTool(
                     if (method == "DELETE") reqBuilder.delete() else reqBuilder.get()
                 }
                 "PUT" -> {
-                    reqBuilder.url(substitutedUrl)
+                    reqBuilder.url(baseHttpUrl)
                     reqBuilder.put(args.toString().toRequestBody(jsonMediaType))
                 }
                 else -> {
-                    reqBuilder.url(substitutedUrl)
+                    reqBuilder.url(baseHttpUrl)
                     reqBuilder.post(args.toString().toRequestBody(jsonMediaType))
                 }
             }

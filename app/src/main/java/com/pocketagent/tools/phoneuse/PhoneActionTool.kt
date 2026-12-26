@@ -2,6 +2,7 @@ package com.pocketagent.tools.phoneuse
 
 import android.accessibilityservice.AccessibilityService
 import com.pocketagent.core.agent.DiffPreview
+import com.pocketagent.core.agent.ExecutionMode
 import com.pocketagent.core.agent.PrivacyScope
 import com.pocketagent.core.agent.PrivacyShield
 import com.pocketagent.core.agent.RiskLevel
@@ -132,8 +133,8 @@ class PhoneActionTool(
             return ToolResult(false, assessment.reason)
         }
 
-        // Hard-block self-clicking PocketAgent's own UI; use app_control instead
-        if (action in setOf("click_node", "tap", "input_text")) {
+        // Hard-block self-clicking PocketAgent's own UI outside unrestricted mode; use app_control instead
+        if (grant.mode != ExecutionMode.UNRESTRICTED && action in setOf("click_node", "tap", "input_text")) {
             val activePkg = AgentAccessibilityService.currentInstance?.getCurrentPackage().orEmpty()
             if (activePkg == "com.pocketagent") {
                 return ToolResult(

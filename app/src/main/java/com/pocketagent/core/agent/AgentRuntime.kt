@@ -11,6 +11,7 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
@@ -21,17 +22,68 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
+import java.security.MessageDigest
 
 data class AgentRunConfig(
     val maxSteps: Int = 10,
     val maxToolOutputChars: Int = 6_000,
-    val repeatCallThreshold: Int = 3,
-    val toolTimeoutMs: Long = 30_000L
+    val repeatCallThreshold: Int = 5,
+    val consecutiveErrorThreshold: Int = 5,
+    val toolTimeoutMs: Long = 30_000L,
+    val maxTransientRetries: Int = 2,
+    val retryBaseDelayMs: Long = 1_000L
 )
+
+internal class ToolCircuitBreaker(
+    private val repeatThreshold: Int,
+    private val errorThreshold: Int
+) {
+    private var lastSignature: String? = null
+    private var repeatCount: Int = 0
+    private var consecutiveErrorCount: Int = 0
+
+    fun checkBeforeCall(toolName: String, canonicalArgs: String): String? {
+        val signature = "$toolName::${sha256Hex(canonicalArgs)}"
+        if (signature == lastSignature) {
+            repeatCount++
+        } else {
+            lastSignature = signature
+            repeatCount = 1
+        }
+        if (repeatThreshold > 0 && repeatCount >= repeatThreshold) {
+            return "检测到连续 $repeatCount 次相同工具与参数调用（$toolName），已自动熔断防止死循环。"
+        }
+        return null
+    }
+
+    fun recordOutcome(toolName: String, success: Boolean): String? {
+        if (success) {
+            consecutiveErrorCount = 0
+            return null
+        }
+        consecutiveErrorCount++
+        if (errorThreshold > 0 && consecutiveErrorCount >= errorThreshold) {
+            return "检测到连续 $consecutiveErrorCount 次工具调用报错（最近：$toolName），已自动熔断防止异常循环。"
+        }
+        return null
+    }
+
+    companion object {
+        fun sha256Hex(input: String): String {
+            val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+            val hex = StringBuilder(digest.size * 2)
+            for (b in digest) {
+                hex.append(String.format("%02x", b.toInt() and 0xFF))
+            }
+            return hex.toString()
+        }
+    }
+}
 
 sealed interface AgentEvent {
     data class AssistantReasoningDelta(val text: String) : AgentEvent
     data class AssistantTextDelta(val text: String) : AgentEvent
+    data class StepNarrationFolded(val narration: String) : AgentEvent
     data class ToolStarted(val callId: String, val toolName: String, val argumentsJson: String) : AgentEvent
     data class ToolFinished(
         val record: ToolStepRecord,
@@ -144,8 +196,10 @@ class AgentRuntime(
             provider.profile.capabilities.maxContextTokens
         }
 
-        var lastCallSignature: String? = null
-        var repeatSignatureCount = 0
+        val circuitBreaker = ToolCircuitBreaker(
+            repeatThreshold = config.repeatCallThreshold,
+            errorThreshold = config.consecutiveErrorThreshold
+        )
         var apiCallCount = 0
         var lastPromptTokens = 0
         var totalPromptTokens = 0
@@ -174,44 +228,63 @@ class AgentRuntime(
             val pendingCalls = mutableListOf<ToolCallRequest>()
             var streamError: LlmStreamEvent.Error? = null
 
-            provider.streamChat(trimmed, toolDefs, effectiveReasoningEffort).collect { event ->
-                when (event) {
-                    is LlmStreamEvent.ReasoningDelta -> {
-                        stepReasoning.append(event.text)
-                        totalReasoning.append(event.text)
-                        emit(AgentEvent.AssistantReasoningDelta(event.text))
-                    }
-                    is LlmStreamEvent.TextDelta -> {
-                        stepText.append(event.text)
-                        emit(AgentEvent.AssistantTextDelta(event.text))
-                    }
-                    is LlmStreamEvent.ToolCallCompleted -> {
-                        pendingCalls.addAll(event.calls)
-                    }
-                    is LlmStreamEvent.Usage -> {
-                        if (event.promptTokens > 0 || event.completionTokens > 0) {
-                            apiCallCount++
-                            if (event.promptTokens > 0) {
-                                lastPromptTokens = event.promptTokens
-                            }
-                            totalPromptTokens += event.promptTokens
-                            totalCompletionTokens += event.completionTokens
-                            if (event.cacheHitTokens >= 0) {
-                                hasCacheUsage = true
-                                totalCacheHitTokens += event.cacheHitTokens
-                                totalCacheMissTokens += if (event.cacheMissTokens >= 0) {
-                                    event.cacheMissTokens
-                                } else {
-                                    (event.promptTokens - event.cacheHitTokens).coerceAtLeast(0)
+            var attempt = 0
+            while (true) {
+                streamError = null
+                provider.streamChat(trimmed, toolDefs, effectiveReasoningEffort).collect { event ->
+                    when (event) {
+                        is LlmStreamEvent.ReasoningDelta -> {
+                            stepReasoning.append(event.text)
+                            totalReasoning.append(event.text)
+                            emit(AgentEvent.AssistantReasoningDelta(event.text))
+                        }
+                        is LlmStreamEvent.TextDelta -> {
+                            stepText.append(event.text)
+                            emit(AgentEvent.AssistantTextDelta(event.text))
+                        }
+                        is LlmStreamEvent.ToolCallCompleted -> {
+                            pendingCalls.addAll(event.calls)
+                        }
+                        is LlmStreamEvent.Usage -> {
+                            if (event.promptTokens > 0 || event.completionTokens > 0) {
+                                apiCallCount++
+                                if (event.promptTokens > 0) {
+                                    lastPromptTokens = event.promptTokens
+                                }
+                                totalPromptTokens += event.promptTokens
+                                totalCompletionTokens += event.completionTokens
+                                if (event.cacheHitTokens >= 0) {
+                                    hasCacheUsage = true
+                                    totalCacheHitTokens += event.cacheHitTokens
+                                    totalCacheMissTokens += if (event.cacheMissTokens >= 0) {
+                                        event.cacheMissTokens
+                                    } else {
+                                        (event.promptTokens - event.cacheHitTokens).coerceAtLeast(0)
+                                    }
                                 }
                             }
                         }
+                        is LlmStreamEvent.Error -> {
+                            streamError = event
+                        }
+                        LlmStreamEvent.Done -> Unit
                     }
-                    is LlmStreamEvent.Error -> {
-                        streamError = event
-                    }
-                    LlmStreamEvent.Done -> Unit
                 }
+
+                val err = streamError
+                val canRetry = err != null &&
+                    err.retryable &&
+                    attempt < config.maxTransientRetries &&
+                    stepText.isEmpty() &&
+                    stepReasoning.isEmpty() &&
+                    pendingCalls.isEmpty()
+                if (canRetry) {
+                    attempt++
+                    val waitMs = config.retryBaseDelayMs * attempt
+                    if (waitMs > 0L) delay(waitMs)
+                    continue
+                }
+                break
             }
 
             if (streamError != null) {
@@ -250,11 +323,10 @@ class AgentRuntime(
                 return@flow
             }
 
-            if (stepText.isNotEmpty()) {
-                // Separate narration before tool execution cleanly if model emits more text after tool run
-                finalAssistantText.append(stepText)
-                emit(AgentEvent.AssistantTextDelta("\n"))
-                finalAssistantText.append("\n")
+            val stepNarration = stepText.toString().trim()
+            if (stepNarration.isNotEmpty()) {
+                // Fold intermediate narration into the tool timeline instead of mixing it into the final answer
+                emit(AgentEvent.StepNarrationFolded(stepNarration))
             }
 
             val assistantWithTools = AgentMessage(
@@ -276,20 +348,9 @@ class AgentRuntime(
 
             if (canRunParallel) {
                 for ((call, args, _) in parsedCalls) {
-                    val signature = "${call.name}::${canonicalizeJson(args)}"
-                    if (signature == lastCallSignature) {
-                        repeatSignatureCount++
-                    } else {
-                        lastCallSignature = signature
-                        repeatSignatureCount = 1
-                    }
-                    if (repeatSignatureCount >= config.repeatCallThreshold) {
-                        emit(
-                            AgentEvent.RunError(
-                                code = "LOOP_BREAKER",
-                                message = "检测到连续 $repeatSignatureCount 次相同工具调用（${call.name}），已自动熔断防止死循环。"
-                            )
-                        )
+                    val breakMsg = circuitBreaker.checkBeforeCall(call.name, canonicalizeJson(args))
+                    if (breakMsg != null) {
+                        emit(AgentEvent.RunError(code = "LOOP_BREAKER", message = breakMsg))
                         return@flow
                     }
                 }
@@ -330,7 +391,8 @@ class AgentRuntime(
                         }
                     }.awaitAll()
                 }
-                for ((call, durationMs, stepResult) in batchResults) {
+                for ((idx, item) in batchResults.withIndex()) {
+                    val (call, durationMs, stepResult) = item
                     val (ok, output) = stepResult.first
                     val uiMeta = stepResult.second
                     aggregatedUiMeta.putAll(uiMeta)
@@ -350,10 +412,16 @@ class AgentRuntime(
                         summary = summary,
                         outputPreview = output.take(400),
                         success = ok,
-                        durationMs = durationMs
+                        durationMs = durationMs,
+                        narration = if (idx == 0) stepNarration else ""
                     )
                     toolSteps += record
                     emit(AgentEvent.ToolFinished(record, uiMeta))
+                    val errorBreakMsg = circuitBreaker.recordOutcome(call.name, ok)
+                    if (errorBreakMsg != null) {
+                        emit(AgentEvent.RunError(code = "LOOP_BREAKER", message = errorBreakMsg))
+                        return@flow
+                    }
                     workingMessages += AgentMessage(
                         role = "tool",
                         content = output,
@@ -362,21 +430,11 @@ class AgentRuntime(
                     )
                 }
             } else {
-                for ((call, parsedArgs, tool) in parsedCalls) {
-                    val signature = "${call.name}::${canonicalizeJson(parsedArgs)}"
-                    if (signature == lastCallSignature) {
-                        repeatSignatureCount++
-                    } else {
-                        lastCallSignature = signature
-                        repeatSignatureCount = 1
-                    }
-                    if (repeatSignatureCount >= config.repeatCallThreshold) {
-                        emit(
-                            AgentEvent.RunError(
-                                code = "LOOP_BREAKER",
-                                message = "检测到连续 $repeatSignatureCount 次相同工具调用（${call.name}），已自动熔断防止死循环。"
-                            )
-                        )
+                for ((idx, parsedItem) in parsedCalls.withIndex()) {
+                    val (call, parsedArgs, tool) = parsedItem
+                    val breakMsg = circuitBreaker.checkBeforeCall(call.name, canonicalizeJson(parsedArgs))
+                    if (breakMsg != null) {
+                        emit(AgentEvent.RunError(code = "LOOP_BREAKER", message = breakMsg))
                         return@flow
                     }
 
@@ -459,10 +517,16 @@ class AgentRuntime(
                         summary = summary,
                         outputPreview = output.take(400),
                         success = ok,
-                        durationMs = durationMs
+                        durationMs = durationMs,
+                        narration = if (idx == 0) stepNarration else ""
                     )
                     toolSteps += record
                     emit(AgentEvent.ToolFinished(record, uiMeta))
+                    val errorBreakMsg = circuitBreaker.recordOutcome(call.name, ok)
+                    if (errorBreakMsg != null) {
+                        emit(AgentEvent.RunError(code = "LOOP_BREAKER", message = errorBreakMsg))
+                        return@flow
+                    }
 
                     val toolMsg = AgentMessage(
                         role = "tool",

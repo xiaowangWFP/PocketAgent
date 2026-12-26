@@ -200,6 +200,7 @@ class LocalShellTool(
         ): String? {
             val trimmed = command.trim()
             if (trimmed.isEmpty()) return "命令不能为空"
+            if (grant.mode == ExecutionMode.UNRESTRICTED) return null
 
             for (pattern in HARD_BLOCKED_PATTERNS) {
                 if (pattern.containsMatchIn(trimmed)) {

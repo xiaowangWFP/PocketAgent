@@ -16,15 +16,20 @@ class LowLevelToolsTest {
     fun localShell_blocksProtectedTargetsSecretsAndDetectsSandboxBoundary() {
         val sandbox = "/tmp/pa_sandbox"
         val privDirs = setOf("/tmp/secret_docs")
-        val closed = TurnPrivacyGrant(ExecutionMode.UNRESTRICTED, emptySet())
-        val secretOpen = TurnPrivacyGrant(ExecutionMode.UNRESTRICTED, setOf(PrivacyScope.SECRET_CREDENTIALS))
+        val mode3 = TurnPrivacyGrant(ExecutionMode.AUTO_DECIDE, emptySet())
+        val mode4 = TurnPrivacyGrant(ExecutionMode.UNRESTRICTED, emptySet())
 
-        assertNotNull(LocalShellTool.validateShellCommand("cat /system/build.prop", sandbox, sandbox, privDirs, closed))
-        assertNotNull(LocalShellTool.validateShellCommand("ls /data/data/com.pocketagent", sandbox, sandbox, privDirs, closed))
-        assertNotNull(LocalShellTool.validateShellCommand("cat shared_prefs/foo.xml", sandbox, sandbox, privDirs, closed))
-        assertNotNull(LocalShellTool.validateShellCommand("cat .env", sandbox, sandbox, privDirs, closed))
-        assertNull(LocalShellTool.validateShellCommand("cat .env", sandbox, sandbox, privDirs, secretOpen))
-        assertNotNull(LocalShellTool.validateShellCommand("ls /tmp/secret_docs", sandbox, sandbox, privDirs, closed))
+        assertNotNull(LocalShellTool.validateShellCommand("cat /system/build.prop", sandbox, sandbox, privDirs, mode3))
+        assertNotNull(LocalShellTool.validateShellCommand("ls /data/data/com.pocketagent", sandbox, sandbox, privDirs, mode3))
+        assertNotNull(LocalShellTool.validateShellCommand("cat shared_prefs/foo.xml", sandbox, sandbox, privDirs, mode3))
+        assertNotNull(LocalShellTool.validateShellCommand("cat .env", sandbox, sandbox, privDirs, mode3))
+        assertNotNull(LocalShellTool.validateShellCommand("ls /tmp/secret_docs", sandbox, sandbox, privDirs, mode3))
+
+        assertNull(LocalShellTool.validateShellCommand("cat /system/build.prop", sandbox, sandbox, privDirs, mode4))
+        assertNull(LocalShellTool.validateShellCommand("ls /data/data/com.pocketagent", sandbox, sandbox, privDirs, mode4))
+        assertNull(LocalShellTool.validateShellCommand("cat shared_prefs/foo.xml", sandbox, sandbox, privDirs, mode4))
+        assertNull(LocalShellTool.validateShellCommand("cat .env", sandbox, sandbox, privDirs, mode4))
+        assertNull(LocalShellTool.validateShellCommand("ls /tmp/secret_docs", sandbox, sandbox, privDirs, mode4))
 
         assertTrue(LocalShellTool.isSandboxOnlyCommand("ls -la && echo hello > a.txt", sandbox, sandbox))
         assertFalse(LocalShellTool.isSandboxOnlyCommand("cat ../outside.txt", sandbox, sandbox))

@@ -19,10 +19,13 @@ import com.pocketagent.core.llm.AgentMessage
 import com.pocketagent.core.llm.ModelProfile
 import com.pocketagent.core.llm.OpenAiCompatibleProvider
 import com.pocketagent.core.llm.ProviderType
+import com.pocketagent.core.llm.RemoteModelMetadata
+import com.pocketagent.core.llm.ResolvedModelCapabilities
 import com.pocketagent.core.llm.ToolCallRequest
 import com.pocketagent.core.llm.ToolStepRecord
 import com.pocketagent.data.db.ChatMessageEntity
 import com.pocketagent.data.db.ChatSessionEntity
+import com.pocketagent.data.prefs.AppSettingsPrefs
 import com.pocketagent.data.prefs.AppSettingsSnapshot
 import com.pocketagent.di.AppContainer
 import com.pocketagent.service.AgentForegroundService
@@ -57,6 +60,7 @@ data class ChatUiMessage(
     val content: String,
     val reasoning: String = "",
     val toolSteps: List<ToolStepRecord> = emptyList(),
+    val thinkingTrace: List<ThinkingTraceItem> = emptyList(),
     val uiMeta: Map<String, String> = emptyMap(),
     val imagePaths: List<String> = emptyList(),
     val isStreaming: Boolean = false
@@ -87,6 +91,20 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
     val activeProfile: StateFlow<ModelProfile?> = container.modelRouter.observeActiveProfile()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
+    val modelMetadataCache: StateFlow<Map<String, Map<String, RemoteModelMetadata>>> =
+        container.modelRouter.metadataCacheFlow
+
+    fun resolveCapabilities(profile: ModelProfile): ResolvedModelCapabilities =
+        container.modelRouter.resolveCapabilities(profile)
+
+    fun resolveCapabilitiesForModel(profile: ModelProfile, modelId: String): ResolvedModelCapabilities =
+        container.modelRouter.resolveCapabilitiesForModel(
+            baseUrl = profile.baseUrl,
+            modelId = modelId,
+            type = profile.type,
+            fallback = profile.capabilities
+        )
+
     val sessions: StateFlow<List<ChatSessionEntity>> = container.database.chatDao().observeSessions()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
@@ -109,7 +127,12 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
     private var overlayApprovalJob: Job? = null
     private var hasHandledInitialSession = false
 
+    private val overlaySubmitHandler: (String) -> Unit = { prompt ->
+        sendMessage(overrideText = prompt, fromOverlay = true)
+    }
+
     init {
+        container.onOverlayPromptSubmit = overlaySubmitHandler
         viewModelScope.launch {
             container.modelRouter.seedDefaultsIfEmpty()
             val latest = container.database.chatDao().observeSessions()
@@ -359,7 +382,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
-    fun sendMessage(overrideText: String? = null) {
+    fun sendMessage(overrideText: String? = null, fromOverlay: Boolean = false) {
         val rawText = (overrideText ?: _uiState.value.inputText).trim()
         val attachedImages = if (overrideText == null) _uiState.value.pendingImages else emptyList()
 
@@ -402,44 +425,58 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
         )
 
         runJob = viewModelScope.launch {
-            val profile = container.modelRouter.getActiveProfile()
-            if (profile == null) {
-                val errText = "⚠️ 请先在「设置」中添加至少一个模型配置。"
-                updateStreamingMessage(assistantMsgId, errText, "", emptyList(), emptyMap(), false)
-                _uiState.value = _uiState.value.copy(
-                    isRunning = false,
-                    activeToolHint = null,
-                    statusBanner = "请先在「设置」中添加至少一个模型配置。"
-                )
-                return@launch
-            }
+            var sessionId: String? = existingSessionId
+            val textBuf = StringBuilder()
+            val reasoningBuf = StringBuilder()
+            val toolSteps = mutableListOf<ToolStepRecord>()
+            val traceBuilder = ThinkingTraceBuilder()
+            val uiMeta = linkedMapOf<String, String>()
+            var wasCancelled = false
+            var startedService = false
+            var keepOverlayAfterFinish = fromOverlay
+            var useOverlay = fromOverlay && container.floatingOverlayManager.canDrawOverlays()
+            var overlayFinishStatus: String? = null
 
-            val sessionId = existingSessionId ?: createSessionInDb(text)
-            _uiState.value = _uiState.value.copy(currentSessionId = sessionId)
-
-            var priorEntities = withContext(Dispatchers.IO) {
-                container.database.chatDao().getMessagesSync(sessionId)
-            }
-
-            val userMetaJson = if (attachedImages.isNotEmpty()) {
-                json.encodeToString(mapOf("imagePaths" to json.encodeToString(attachedImages)))
-            } else null
-
-            withContext(Dispatchers.IO) {
-                container.database.chatDao().insertMessage(
-                    ChatMessageEntity(
-                        id = userMsgId,
-                        sessionId = sessionId,
-                        role = "user",
-                        content = text,
-                        uiMetaJson = userMetaJson,
-                        createdAt = now
+            try {
+                val profile = container.modelRouter.getActiveProfile()
+                if (profile == null) {
+                    val errText = "⚠️ 请先在「设置」中添加至少一个模型配置。"
+                    updateStreamingMessage(assistantMsgId, errText, "", emptyList(), emptyList(), emptyMap(), false)
+                    _uiState.value = _uiState.value.copy(
+                        isRunning = false,
+                        activeToolHint = null,
+                        statusBanner = "请先在「设置」中添加至少一个模型配置。"
                     )
-                )
-                container.database.chatDao().getSession(sessionId)?.let { s ->
-                    container.database.chatDao().upsertSession(s.copy(updatedAt = now))
+                    return@launch
                 }
-            }
+
+                val activeSessionId = existingSessionId ?: createSessionInDb(text)
+                sessionId = activeSessionId
+                _uiState.value = _uiState.value.copy(currentSessionId = activeSessionId)
+
+                var priorEntities = withContext(Dispatchers.IO) {
+                    container.database.chatDao().getMessagesSync(activeSessionId)
+                }
+
+                val userMetaJson = if (attachedImages.isNotEmpty()) {
+                    json.encodeToString(mapOf("imagePaths" to json.encodeToString(attachedImages)))
+                } else null
+
+                withContext(Dispatchers.IO) {
+                    container.database.chatDao().insertMessage(
+                        ChatMessageEntity(
+                            id = userMsgId,
+                            sessionId = activeSessionId,
+                            role = "user",
+                            content = text,
+                            uiMetaJson = userMetaJson,
+                            createdAt = now
+                        )
+                    )
+                    container.database.chatDao().getSession(activeSessionId)?.let { s ->
+                        container.database.chatDao().upsertSession(s.copy(updatedAt = now))
+                    }
+                }
 
             val memories = withContext(Dispatchers.IO) {
                 container.database.userMemoryDao().getAllSync()
@@ -471,10 +508,11 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                 val baseEffective = container.contextCompactor.buildEffectiveHistory(baseItems)
                 val threshold = settingsSnap.autoCompactThresholdPct
                 if (threshold > 0 && baseItems.size >= 3) {
+                    val modelMax = container.modelRouter.resolveCapabilities(effectiveProfile).maxContextTokens
                     val effectiveLimit = if (settingsSnap.contextLimitTokens > 0) {
-                        settingsSnap.contextLimitTokens.coerceAtLeast(2_000)
+                        settingsSnap.contextLimitTokens.coerceIn(AppSettingsPrefs.MIN_CONTEXT_LIMIT_TOKENS, modelMax)
                     } else {
-                        effectiveProfile.capabilities.maxContextTokens
+                        modelMax
                     }
                     val lastPromptFromMeta = priorEntities.lastOrNull { e ->
                         e.role == "assistant" && !e.uiMetaJson.isNullOrBlank()
@@ -507,14 +545,14 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                             container.database.chatDao().insertMessage(
                                 ChatMessageEntity(
                                     id = "msg_cmp_${UUID.randomUUID().toString().take(8)}",
-                                    sessionId = sessionId,
+                                    sessionId = activeSessionId,
                                     role = "assistant",
                                     content = compacted.summaryText,
                                     uiMetaJson = json.encodeToString(cmpMeta),
                                     createdAt = now - 1L
                                 )
                             )
-                            priorEntities = container.database.chatDao().getMessagesSync(sessionId)
+                            priorEntities = container.database.chatDao().getMessagesSync(activeSessionId)
                                 .filterNot { it.id == userMsgId }
                             val refreshedItems = priorEntities.mapNotNull { it.toStoredHistoryItem(emptyList()) }
                             return@withContext container.contextCompactor.buildEffectiveHistory(refreshedItems)
@@ -576,16 +614,14 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                 _uiState.value = _uiState.value.copy(statusBanner = bannerMessage)
             }
 
-            val textBuf = StringBuilder()
-            val reasoningBuf = StringBuilder()
-            val toolSteps = mutableListOf<ToolStepRecord>()
-            val uiMeta = linkedMapOf<String, String>()
-            var wasCancelled = false
-
             container.activeRunCanceller = { stopRunning() }
             AgentForegroundService.start(container.appContext, "思考中…")
-            if (phoneUseActive && container.floatingOverlayManager.canDrawOverlays()) {
-                container.floatingOverlayManager.show("思考中…")
+            startedService = true
+            keepOverlayAfterFinish = fromOverlay || settingsSnap.persistentFloatingIcon
+            useOverlay = (fromOverlay || settingsSnap.persistentFloatingIcon || phoneUseActive) &&
+                container.floatingOverlayManager.canDrawOverlays()
+            if (useOverlay) {
+                container.floatingOverlayManager.onAgentRunStarted("思考中…")
                 overlayApprovalJob?.cancel()
                 overlayApprovalJob = viewModelScope.launch {
                     container.safetyGuard.pendingApproval.collect { pending ->
@@ -598,8 +634,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                 }
             }
 
-            try {
-                container.agentRuntime.run(
+            container.agentRuntime.run(
                     provider = provider,
                     systemPrompt = systemPrompt,
                     historyMessages = effectiveHistory,
@@ -609,42 +644,107 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                     when (event) {
                         is AgentEvent.AssistantReasoningDelta -> {
                             reasoningBuf.append(event.text)
-                            updateStreamingMessage(assistantMsgId, textBuf.toString(), reasoningBuf.toString(), toolSteps, uiMeta, true)
+                            traceBuilder.appendReasoning(event.text)
+                            updateStreamingMessage(
+                                assistantMsgId,
+                                textBuf.toString(),
+                                reasoningBuf.toString(),
+                                toolSteps,
+                                traceBuilder.snapshot(),
+                                uiMeta,
+                                true
+                            )
                         }
                         is AgentEvent.AssistantTextDelta -> {
                             textBuf.append(event.text)
                             _uiState.value = _uiState.value.copy(activeToolHint = null)
-                            updateStreamingMessage(assistantMsgId, textBuf.toString(), reasoningBuf.toString(), toolSteps, uiMeta, true)
+                            if (useOverlay) {
+                                container.floatingOverlayManager.updateOutput(textBuf.toString())
+                            }
+                            updateStreamingMessage(
+                                assistantMsgId,
+                                textBuf.toString(),
+                                reasoningBuf.toString(),
+                                toolSteps,
+                                traceBuilder.snapshot(),
+                                uiMeta,
+                                true
+                            )
+                        }
+                        is AgentEvent.StepNarrationFolded -> {
+                            textBuf.clear()
+                            traceBuilder.appendNarration(event.narration)
+                            if (useOverlay) {
+                                container.floatingOverlayManager.updateOutput("")
+                            }
+                            updateStreamingMessage(
+                                assistantMsgId,
+                                "",
+                                reasoningBuf.toString(),
+                                toolSteps,
+                                traceBuilder.snapshot(),
+                                uiMeta,
+                                true
+                            )
                         }
                         is AgentEvent.ToolStarted -> {
+                            traceBuilder.onToolStarted(event.callId, event.toolName, event.argumentsJson)
                             val hint = friendlyToolHint(event.toolName)
                             _uiState.value = _uiState.value.copy(activeToolHint = hint)
                             AgentForegroundService.update(container.appContext, hint)
-                            if (phoneUseActive) {
+                            if (useOverlay) {
                                 container.floatingOverlayManager.updateStatus(hint)
                             }
+                            updateStreamingMessage(
+                                assistantMsgId,
+                                textBuf.toString(),
+                                reasoningBuf.toString(),
+                                toolSteps,
+                                traceBuilder.snapshot(),
+                                uiMeta,
+                                true
+                            )
                         }
                         is AgentEvent.ToolFinished -> {
                             toolSteps += event.record
+                            traceBuilder.onToolFinished(event.record)
                             uiMeta.putAll(event.uiMetadata)
                             _uiState.value = _uiState.value.copy(activeToolHint = "整理结果中…")
-                            if (phoneUseActive) {
+                            if (useOverlay) {
                                 container.floatingOverlayManager.updateStatus("整理结果中…")
                             }
-                            updateStreamingMessage(assistantMsgId, textBuf.toString(), reasoningBuf.toString(), toolSteps, uiMeta, true)
+                            updateStreamingMessage(
+                                assistantMsgId,
+                                textBuf.toString(),
+                                reasoningBuf.toString(),
+                                toolSteps,
+                                traceBuilder.snapshot(),
+                                uiMeta,
+                                true
+                            )
                         }
                         is AgentEvent.RunCompleted -> {
                             val finalText = event.finalText.ifBlank { textBuf.toString() }
+                            if (useOverlay) {
+                                container.floatingOverlayManager.updateOutput(finalText)
+                                overlayFinishStatus = "已完成"
+                            }
                             val delta = event.conversationDelta
                             val lastDelta = delta.lastOrNull()
                             val lastIsFinalAssistant = lastDelta != null &&
                                 lastDelta.role == "assistant" &&
                                 lastDelta.toolCalls.isNullOrEmpty()
                             val persistedContent = if (lastIsFinalAssistant) lastDelta!!.content else finalText
-                            val persistedMeta = if (finalText != persistedContent && finalText.isNotBlank()) {
+                            val finalTrace = traceBuilder.snapshot()
+                            val baseMeta = if (finalText != persistedContent && finalText.isNotBlank()) {
                                 event.uiMetadata + ("displayContent" to finalText)
                             } else {
                                 event.uiMetadata
+                            }
+                            val persistedMeta = if (finalTrace.isNotEmpty()) {
+                                baseMeta + ("thinkingTraceJson" to encodeThinkingTrace(finalTrace))
+                            } else {
+                                baseMeta
                             }
                             withContext(Dispatchers.IO) {
                                 // Persist intermediate tool_calls/tool messages verbatim for byte-exact KV-cache replay
@@ -655,7 +755,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                                     container.database.chatDao().insertMessage(
                                         ChatMessageEntity(
                                             id = "msg_${UUID.randomUUID().toString().take(8)}",
-                                            sessionId = sessionId,
+                                            sessionId = activeSessionId,
                                             role = dm.role,
                                             content = dm.content,
                                             toolCallsJson = dm.toolCalls?.let { json.encodeToString(it) },
@@ -668,7 +768,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                                 container.database.chatDao().insertMessage(
                                     ChatMessageEntity(
                                         id = assistantMsgId,
-                                        sessionId = sessionId,
+                                        sessionId = activeSessionId,
                                         role = "assistant",
                                         content = persistedContent,
                                         reasoningContent = event.reasoningText.takeIf { it.isNotBlank() },
@@ -683,6 +783,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                                 finalText,
                                 event.reasoningText,
                                 event.toolSteps,
+                                finalTrace,
                                 persistedMeta,
                                 false
                             )
@@ -693,12 +794,22 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                             } else {
                                 "${textBuf}\n\n⚠️ ${event.message}"
                             }
-                            val errorMeta = uiMeta.toMutableMap().apply { put("isError", "true") }
+                            if (useOverlay) {
+                                container.floatingOverlayManager.updateOutput(errContent)
+                                overlayFinishStatus = "运行异常"
+                            }
+                            val finalTrace = traceBuilder.snapshot()
+                            val errorMeta = uiMeta.toMutableMap().apply {
+                                put("isError", "true")
+                                if (finalTrace.isNotEmpty()) {
+                                    put("thinkingTraceJson", encodeThinkingTrace(finalTrace))
+                                }
+                            }
                             withContext(Dispatchers.IO) {
                                 container.database.chatDao().insertMessage(
                                     ChatMessageEntity(
                                         id = assistantMsgId,
-                                        sessionId = sessionId,
+                                        sessionId = activeSessionId,
                                         role = "assistant",
                                         content = errContent,
                                         reasoningContent = reasoningBuf.toString().takeIf { it.isNotBlank() },
@@ -708,24 +819,39 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                                     )
                                 )
                             }
-                            updateStreamingMessage(assistantMsgId, errContent, reasoningBuf.toString(), toolSteps, errorMeta, false)
+                            updateStreamingMessage(
+                                assistantMsgId,
+                                errContent,
+                                reasoningBuf.toString(),
+                                toolSteps,
+                                finalTrace,
+                                errorMeta,
+                                false
+                            )
                         }
                     }
                 }
             } catch (e: CancellationException) {
                 wasCancelled = true
-                if (textBuf.isNotEmpty() || reasoningBuf.isNotEmpty() || toolSteps.isNotEmpty()) {
+                val sid = sessionId
+                val finalTrace = traceBuilder.snapshot()
+                if (sid != null && (textBuf.isNotEmpty() || reasoningBuf.isNotEmpty() || toolSteps.isNotEmpty())) {
+                    val cancelMeta = uiMeta.toMutableMap().apply {
+                        if (finalTrace.isNotEmpty()) {
+                            put("thinkingTraceJson", encodeThinkingTrace(finalTrace))
+                        }
+                    }
                     runCatching {
                         withContext(NonCancellable + Dispatchers.IO) {
                             container.database.chatDao().insertMessage(
                                 ChatMessageEntity(
                                     id = assistantMsgId,
-                                    sessionId = sessionId,
+                                    sessionId = sid,
                                     role = "assistant",
                                     content = textBuf.toString().ifBlank { "（已手动停止）" },
                                     reasoningContent = reasoningBuf.toString().takeIf { it.isNotBlank() },
                                     toolStepsJson = if (toolSteps.isNotEmpty()) json.encodeToString(toolSteps) else null,
-                                    uiMetaJson = if (uiMeta.isNotEmpty()) json.encodeToString(uiMeta) else null,
+                                    uiMetaJson = if (cancelMeta.isNotEmpty()) json.encodeToString(cancelMeta) else null,
                                     createdAt = System.currentTimeMillis()
                                 )
                             )
@@ -740,32 +866,58 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                 } else {
                     "${textBuf}\n\n⚠️ 运行异常：$message"
                 }
-                val errorMeta = uiMeta.toMutableMap().apply { put("isError", "true") }
-                runCatching {
-                    withContext(Dispatchers.IO) {
-                        container.database.chatDao().insertMessage(
-                            ChatMessageEntity(
-                                id = assistantMsgId,
-                                sessionId = sessionId,
-                                role = "assistant",
-                                content = errContent,
-                                reasoningContent = reasoningBuf.toString().takeIf { it.isNotBlank() },
-                                toolStepsJson = if (toolSteps.isNotEmpty()) json.encodeToString(toolSteps) else null,
-                                uiMetaJson = json.encodeToString(errorMeta),
-                                createdAt = System.currentTimeMillis()
-                            )
-                        )
+                val finalTrace = traceBuilder.snapshot()
+                val errorMeta = uiMeta.toMutableMap().apply {
+                    put("isError", "true")
+                    if (finalTrace.isNotEmpty()) {
+                        put("thinkingTraceJson", encodeThinkingTrace(finalTrace))
                     }
                 }
-                updateStreamingMessage(assistantMsgId, errContent, reasoningBuf.toString(), toolSteps, errorMeta, false)
+                val sid = sessionId
+                if (sid != null) {
+                    runCatching {
+                        withContext(Dispatchers.IO) {
+                            container.database.chatDao().insertMessage(
+                                ChatMessageEntity(
+                                    id = assistantMsgId,
+                                    sessionId = sid,
+                                    role = "assistant",
+                                    content = errContent,
+                                    reasoningContent = reasoningBuf.toString().takeIf { it.isNotBlank() },
+                                    toolStepsJson = if (toolSteps.isNotEmpty()) json.encodeToString(toolSteps) else null,
+                                    uiMetaJson = json.encodeToString(errorMeta),
+                                    createdAt = System.currentTimeMillis()
+                                )
+                            )
+                        }
+                    }
+                }
+                updateStreamingMessage(
+                    assistantMsgId,
+                    errContent,
+                    reasoningBuf.toString(),
+                    toolSteps,
+                    finalTrace,
+                    errorMeta,
+                    false
+                )
             } finally {
                 container.safetyGuard.clearPending()
                 overlayApprovalJob?.cancel()
                 overlayApprovalJob = null
-                container.floatingOverlayManager.hide()
+                if (keepOverlayAfterFinish) {
+                    container.floatingOverlayManager.onAgentRunFinished(
+                        overlayFinishStatus ?: if (wasCancelled) "已停止" else "已完成"
+                    )
+                } else {
+                    container.floatingOverlayManager.hide()
+                }
                 container.activeRunCanceller = null
-                AgentForegroundService.finish(container.appContext)
-                if (_uiState.value.currentSessionId == sessionId) {
+                if (startedService) {
+                    AgentForegroundService.finish(container.appContext)
+                }
+                val sid = sessionId
+                if (_uiState.value.currentSessionId == sid) {
                     _uiState.value = _uiState.value.copy(
                         isRunning = false,
                         activeToolHint = null,
@@ -784,8 +936,8 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                     // an empty manual-stop placeholder.
                     val hasPartialOrFinished = !wasCancelled ||
                         textBuf.isNotEmpty() || reasoningBuf.isNotEmpty() || toolSteps.isNotEmpty()
-                    if (hasPartialOrFinished) {
-                        resyncMessageObserver(sessionId)
+                    if (sid != null && hasPartialOrFinished) {
+                        resyncMessageObserver(sid)
                     }
                 }
             }
@@ -798,7 +950,11 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
         overlayApprovalJob?.cancel()
         overlayApprovalJob = null
         container.safetyGuard.clearPending()
-        container.floatingOverlayManager.hide()
+        if (settings.value.persistentFloatingIcon) {
+            container.floatingOverlayManager.onAgentRunFinished("已停止")
+        } else {
+            container.floatingOverlayManager.hide()
+        }
         container.activeRunCanceller = null
         AgentForegroundService.finish(container.appContext)
         if (_uiState.value.isRunning) {
@@ -978,6 +1134,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
         content: String,
         reasoning: String,
         toolSteps: List<ToolStepRecord>,
+        thinkingTrace: List<ThinkingTraceItem>,
         uiMeta: Map<String, String>,
         isStreaming: Boolean
     ) {
@@ -987,6 +1144,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                     content = content,
                     reasoning = reasoning,
                     toolSteps = toolSteps.toList(),
+                    thinkingTrace = thinkingTrace.toList(),
                     uiMeta = uiMeta.toMap(),
                     isStreaming = isStreaming
                 )
@@ -1036,12 +1194,18 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
             runCatching { json.decodeFromString<List<ToolStepRecord>>(it) }.getOrNull()
         }.orEmpty()
         val meta = parseUiMeta(uiMetaJson)
+        val reasoningStr = reasoningContent.orEmpty()
+        val trace = meta["thinkingTraceJson"]
+            ?.let { decodeThinkingTrace(it) }
+            ?.takeIf { it.isNotEmpty() }
+            ?: buildFallbackThinkingTrace(reasoningStr, steps)
         return ChatUiMessage(
             id = id,
             role = role,
             content = meta["displayContent"] ?: content,
-            reasoning = reasoningContent.orEmpty(),
+            reasoning = reasoningStr,
             toolSteps = steps,
+            thinkingTrace = trace,
             uiMeta = meta,
             imagePaths = parseImagePaths(meta),
             isStreaming = false
@@ -1110,6 +1274,13 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
         } else {
             true
         }
+    }
+
+    override fun onCleared() {
+        if (container.onOverlayPromptSubmit === overlaySubmitHandler) {
+            container.onOverlayPromptSubmit = null
+        }
+        super.onCleared()
     }
 
     class Factory(private val container: AppContainer) : ViewModelProvider.Factory {

@@ -2,8 +2,10 @@ package com.pocketagent.core.llm
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -32,7 +34,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 class OpenAiCompatibleProvider(
     override val profile: ModelProfile,
     private val apiKey: String?,
-    private val httpClient: OkHttpClient
+    private val httpClient: OkHttpClient,
+    private val finishSettleMs: Long = FINISH_SETTLE_MS
 ) : LlmProvider {
 
     private val json = Json {
@@ -60,25 +63,30 @@ class OpenAiCompatibleProvider(
             return@callbackFlow
         }
 
+        val flowScope = this
+        val bufferLock = Any()
         val useNativeTools = profile.capabilities.supportsToolCalling && tools.isNotEmpty()
         val toolBuffers = linkedMapOf<Int, ToolCallAccumulator>()
         val toolCallsEmitted = AtomicBoolean(false)
         val finished = AtomicBoolean(false)
+        val finishSettleScheduled = AtomicBoolean(false)
         val fallbackBuffer = StringBuilder()
         val activeSource = java.util.concurrent.atomic.AtomicReference<EventSource?>(null)
 
         fun flushToolCallsIfPending() {
-            if (toolBuffers.isEmpty()) return
-            if (!toolCallsEmitted.compareAndSet(false, true)) return
-            val calls = toolBuffers.entries
-                .sortedBy { it.key }
-                .mapNotNull { (_, acc) ->
-                    val name = acc.name.trim()
-                    if (name.isEmpty()) return@mapNotNull null
-                    val callId = acc.id.ifBlank { "call_${UUID.randomUUID().toString().take(8)}" }
-                    val rawArgs = acc.args.toString().trim().ifEmpty { "{}" }
-                    ToolCallRequest(id = callId, name = name, argumentsJson = rawArgs)
-                }
+            val calls = synchronized(bufferLock) {
+                if (toolBuffers.isEmpty()) return@synchronized emptyList()
+                if (!toolCallsEmitted.compareAndSet(false, true)) return@synchronized emptyList()
+                toolBuffers.entries
+                    .sortedBy { it.key }
+                    .mapNotNull { (_, acc) ->
+                        val name = acc.name.trim()
+                        if (name.isEmpty()) return@mapNotNull null
+                        val callId = acc.id.ifBlank { "call_${UUID.randomUUID().toString().take(8)}" }
+                        val rawArgs = acc.args.toString().trim().ifEmpty { "{}" }
+                        ToolCallRequest(id = callId, name = name, argumentsJson = rawArgs)
+                    }
+            }
             if (calls.isNotEmpty()) {
                 trySend(LlmStreamEvent.ToolCallCompleted(calls))
             }
@@ -86,36 +94,64 @@ class OpenAiCompatibleProvider(
 
         fun completeStream() {
             if (!finished.compareAndSet(false, true)) return
+            activeSource.get()?.cancel()
             if (profile.capabilities.supportsToolCalling) {
                 flushToolCallsIfPending()
-            } else if (tools.isNotEmpty() && fallbackBuffer.isNotEmpty()) {
-                val (cleanedText, calls) = PromptToolFallback.extractToolCalls(fallbackBuffer.toString())
-                if (cleanedText.isNotEmpty()) {
-                    trySend(LlmStreamEvent.TextDelta(cleanedText))
+            } else if (tools.isNotEmpty()) {
+                val rawFallback = synchronized(bufferLock) {
+                    if (fallbackBuffer.isEmpty()) "" else {
+                        fallbackBuffer.toString().also { fallbackBuffer.clear() }
+                    }
                 }
-                if (calls.isNotEmpty()) {
-                    trySend(LlmStreamEvent.ToolCallCompleted(calls))
+                if (rawFallback.isNotEmpty()) {
+                    val (cleanedText, calls) = PromptToolFallback.extractToolCalls(rawFallback)
+                    if (cleanedText.isNotEmpty()) {
+                        trySend(LlmStreamEvent.TextDelta(cleanedText))
+                    }
+                    if (calls.isNotEmpty()) {
+                        trySend(LlmStreamEvent.ToolCallCompleted(calls))
+                    }
                 }
-                fallbackBuffer.clear()
             }
             trySend(LlmStreamEvent.Done)
             close()
         }
 
+        fun scheduleSettleCompletionIfNeeded() {
+            if (!finishSettleScheduled.compareAndSet(false, true)) return
+            // Some OpenAI-compatible gateways send finish_reason but omit [DONE] and keep the
+            // SSE connection alive. Without this fallback the UI stays in "生成中" until the
+            // 120s read timeout fires even though the answer is already complete.
+            flowScope.launch {
+                delay(finishSettleMs)
+                if (!finished.get()) completeStream()
+            }
+        }
+
         fun launchStream(effort: String?, isRetry: Boolean) {
-            val requestBodyJson = buildChatRequestBody(
-                messages = messages,
-                tools = tools,
-                useNativeTools = useNativeTools,
-                stream = true,
-                reasoningEffort = effort
-            )
-            val requestBuilder = Request.Builder()
-                .url("$baseUrl/chat/completions")
-                .header("Accept", "text/event-stream")
-                .post(requestBodyJson.toString().toRequestBody(jsonMediaType))
-            if (!apiKey.isNullOrBlank()) {
-                requestBuilder.header("Authorization", "Bearer $apiKey")
+            val requestBuilder: Request.Builder
+            try {
+                val requestBodyJson = buildChatRequestBody(
+                    messages = messages,
+                    tools = tools,
+                    useNativeTools = useNativeTools,
+                    stream = true,
+                    reasoningEffort = effort
+                )
+                requestBuilder = Request.Builder()
+                    .url("$baseUrl/chat/completions")
+                    .header("Accept", "text/event-stream")
+                    .post(requestBodyJson.toString().toRequestBody(jsonMediaType))
+                if (!apiKey.isNullOrBlank()) {
+                    requestBuilder.header("Authorization", "Bearer $apiKey")
+                }
+            } catch (e: Exception) {
+                if (finished.compareAndSet(false, true)) {
+                    val msg = sanitizeMessage("模型请求配置错误：${e.message ?: e::class.simpleName}")
+                    trySend(LlmStreamEvent.Error("CONFIG_ERROR", msg, retryable = false))
+                    close()
+                }
+                return
             }
 
             val listener = object : EventSourceListener() {
@@ -175,7 +211,7 @@ class OpenAiCompatibleProvider(
                         val content = delta["content"]?.jsonPrimitive?.contentOrNull
                         if (!content.isNullOrEmpty()) {
                             if (!useNativeTools && tools.isNotEmpty()) {
-                                fallbackBuffer.append(content)
+                                synchronized(bufferLock) { fallbackBuffer.append(content) }
                             } else {
                                 trySend(LlmStreamEvent.TextDelta(content))
                             }
@@ -183,27 +219,32 @@ class OpenAiCompatibleProvider(
 
                         val toolCallsDelta = delta["tool_calls"] as? JsonArray
                         if (toolCallsDelta != null) {
-                            for (element in toolCallsDelta) {
-                                val tcObj = element as? JsonObject ?: continue
-                                val idx = tcObj["index"]?.jsonPrimitive?.intOrNull ?: 0
-                                val acc = toolBuffers.getOrPut(idx) { ToolCallAccumulator() }
-                                val tcId = tcObj["id"]?.jsonPrimitive?.contentOrNull
-                                if (!tcId.isNullOrEmpty()) acc.id = tcId
+                            synchronized(bufferLock) {
+                                for (element in toolCallsDelta) {
+                                    val tcObj = element as? JsonObject ?: continue
+                                    val idx = tcObj["index"]?.jsonPrimitive?.intOrNull ?: 0
+                                    val acc = toolBuffers.getOrPut(idx) { ToolCallAccumulator() }
+                                    val tcId = tcObj["id"]?.jsonPrimitive?.contentOrNull
+                                    if (!tcId.isNullOrEmpty()) acc.id = tcId
 
-                                val fnObj = tcObj["function"] as? JsonObject
-                                if (fnObj != null) {
-                                    val fnName = fnObj["name"]?.jsonPrimitive?.contentOrNull
-                                    if (!fnName.isNullOrEmpty()) acc.name += fnName
-                                    val fnArgs = fnObj["arguments"]?.jsonPrimitive?.contentOrNull
-                                    if (!fnArgs.isNullOrEmpty()) acc.args.append(fnArgs)
+                                    val fnObj = tcObj["function"] as? JsonObject
+                                    if (fnObj != null) {
+                                        val fnName = fnObj["name"]?.jsonPrimitive?.contentOrNull
+                                        if (!fnName.isNullOrEmpty()) acc.name += fnName
+                                        val fnArgs = fnObj["arguments"]?.jsonPrimitive?.contentOrNull
+                                        if (!fnArgs.isNullOrEmpty()) acc.args.append(fnArgs)
+                                    }
                                 }
                             }
                         }
                     }
 
                     val finishReason = firstChoice["finish_reason"]?.jsonPrimitive?.contentOrNull
-                    if (finishReason == "tool_calls") {
-                        flushToolCallsIfPending()
+                    if (!finishReason.isNullOrBlank()) {
+                        if (finishReason == "tool_calls") {
+                            flushToolCallsIfPending()
+                        }
+                        scheduleSettleCompletionIfNeeded()
                     }
                 }
 
@@ -217,6 +258,10 @@ class OpenAiCompatibleProvider(
                     response: Response?
                 ) {
                     if (finished.get()) return
+                    if (finishSettleScheduled.get()) {
+                        completeStream()
+                        return
+                    }
                     val code = response?.code
                     val bodySnippet = runCatching { response?.body?.string()?.take(300) }.getOrNull()
                     if (!isRetry && !effort.isNullOrBlank() && effort.lowercase() != "default" &&
@@ -538,6 +583,8 @@ class OpenAiCompatibleProvider(
     }
 
     companion object {
+        private const val FINISH_SETTLE_MS = 1_500L
+
         private val VISION_MODEL_TOKENS = listOf(
             "gpt-4o", "gpt-4.1", "gpt-4.5", "gpt-5",
             "claude-3", "claude-4", "claude-5",

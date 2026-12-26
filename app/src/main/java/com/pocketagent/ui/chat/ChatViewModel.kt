@@ -29,8 +29,10 @@ import com.pocketagent.service.AgentForegroundService
 import com.pocketagent.tools.browser.MiniBrowserEngine
 import com.pocketagent.tools.browser.MiniBrowserState
 import com.pocketagent.tools.phoneuse.AgentAccessibilityService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -248,7 +250,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                     return@launch
                 }
                 val priorEntities = container.database.chatDao().getMessagesSync(sessionId)
-                val storedItems = priorEntities.map { it.toStoredHistoryItem(emptyList()) }
+                val storedItems = priorEntities.mapNotNull { it.toStoredHistoryItem(emptyList()) }
                 val provider = container.modelRouter.createProvider(profile)
                 val res = container.contextCompactor.compact(provider, storedItems)
                 res.fold(
@@ -465,7 +467,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
 
             // User-configured auto-compaction before running the new turn
             var effectiveHistory = withContext(Dispatchers.IO) {
-                val baseItems = priorEntities.map { it.toStoredHistoryItem(emptyList()) }
+                val baseItems = priorEntities.mapNotNull { it.toStoredHistoryItem(emptyList()) }
                 val baseEffective = container.contextCompactor.buildEffectiveHistory(baseItems)
                 val threshold = settingsSnap.autoCompactThresholdPct
                 if (threshold > 0 && baseItems.size >= 3) {
@@ -514,7 +516,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                             )
                             priorEntities = container.database.chatDao().getMessagesSync(sessionId)
                                 .filterNot { it.id == userMsgId }
-                            val refreshedItems = priorEntities.map { it.toStoredHistoryItem(emptyList()) }
+                            val refreshedItems = priorEntities.mapNotNull { it.toStoredHistoryItem(emptyList()) }
                             return@withContext container.contextCompactor.buildEffectiveHistory(refreshedItems)
                         }
                     }
@@ -543,7 +545,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                         .map { it.id }
                         .toSet()
                     val histWithImages = if (recentImageIds.isNotEmpty()) {
-                        val enriched = priorEntities.map { entity ->
+                        val enriched = priorEntities.mapNotNull { entity ->
                             val b64s = if (entity.id in recentImageIds) {
                                 parseImagePaths(parseUiMeta(entity.uiMetaJson))
                                     .mapNotNull { ImageAttachmentHelper.encodeFileToBase64Jpeg(File(it)) }
@@ -578,6 +580,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
             val reasoningBuf = StringBuilder()
             val toolSteps = mutableListOf<ToolStepRecord>()
             val uiMeta = linkedMapOf<String, String>()
+            var wasCancelled = false
 
             container.activeRunCanceller = { stopRunning() }
             AgentForegroundService.start(container.appContext, "思考中…")
@@ -690,6 +693,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                             } else {
                                 "${textBuf}\n\n⚠️ ${event.message}"
                             }
+                            val errorMeta = uiMeta.toMutableMap().apply { put("isError", "true") }
                             withContext(Dispatchers.IO) {
                                 container.database.chatDao().insertMessage(
                                     ChatMessageEntity(
@@ -699,15 +703,61 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                                         content = errContent,
                                         reasoningContent = reasoningBuf.toString().takeIf { it.isNotBlank() },
                                         toolStepsJson = if (toolSteps.isNotEmpty()) json.encodeToString(toolSteps) else null,
-                                        uiMetaJson = if (uiMeta.isNotEmpty()) json.encodeToString(uiMeta) else null,
+                                        uiMetaJson = json.encodeToString(errorMeta),
                                         createdAt = System.currentTimeMillis()
                                     )
                                 )
                             }
-                            updateStreamingMessage(assistantMsgId, errContent, reasoningBuf.toString(), toolSteps, uiMeta, false)
+                            updateStreamingMessage(assistantMsgId, errContent, reasoningBuf.toString(), toolSteps, errorMeta, false)
                         }
                     }
                 }
+            } catch (e: CancellationException) {
+                wasCancelled = true
+                if (textBuf.isNotEmpty() || reasoningBuf.isNotEmpty() || toolSteps.isNotEmpty()) {
+                    runCatching {
+                        withContext(NonCancellable + Dispatchers.IO) {
+                            container.database.chatDao().insertMessage(
+                                ChatMessageEntity(
+                                    id = assistantMsgId,
+                                    sessionId = sessionId,
+                                    role = "assistant",
+                                    content = textBuf.toString().ifBlank { "（已手动停止）" },
+                                    reasoningContent = reasoningBuf.toString().takeIf { it.isNotBlank() },
+                                    toolStepsJson = if (toolSteps.isNotEmpty()) json.encodeToString(toolSteps) else null,
+                                    uiMetaJson = if (uiMeta.isNotEmpty()) json.encodeToString(uiMeta) else null,
+                                    createdAt = System.currentTimeMillis()
+                                )
+                            )
+                        }
+                    }
+                }
+                throw e
+            } catch (e: Exception) {
+                val message = e.message ?: e::class.simpleName ?: "未知异常"
+                val errContent = if (textBuf.isEmpty()) {
+                    "⚠️ 运行异常：$message"
+                } else {
+                    "${textBuf}\n\n⚠️ 运行异常：$message"
+                }
+                val errorMeta = uiMeta.toMutableMap().apply { put("isError", "true") }
+                runCatching {
+                    withContext(Dispatchers.IO) {
+                        container.database.chatDao().insertMessage(
+                            ChatMessageEntity(
+                                id = assistantMsgId,
+                                sessionId = sessionId,
+                                role = "assistant",
+                                content = errContent,
+                                reasoningContent = reasoningBuf.toString().takeIf { it.isNotBlank() },
+                                toolStepsJson = if (toolSteps.isNotEmpty()) json.encodeToString(toolSteps) else null,
+                                uiMetaJson = json.encodeToString(errorMeta),
+                                createdAt = System.currentTimeMillis()
+                            )
+                        )
+                    }
+                }
+                updateStreamingMessage(assistantMsgId, errContent, reasoningBuf.toString(), toolSteps, errorMeta, false)
             } finally {
                 container.safetyGuard.clearPending()
                 overlayApprovalJob?.cancel()
@@ -715,9 +765,29 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                 container.floatingOverlayManager.hide()
                 container.activeRunCanceller = null
                 AgentForegroundService.finish(container.appContext)
-                _uiState.value = _uiState.value.copy(isRunning = false, activeToolHint = null)
-                // Ensure message observer stays attached for newly created sessions
-                ensureMessageObserver(sessionId)
+                if (_uiState.value.currentSessionId == sessionId) {
+                    _uiState.value = _uiState.value.copy(
+                        isRunning = false,
+                        activeToolHint = null,
+                        messages = _uiState.value.messages.map { msg ->
+                            if (msg.isStreaming) {
+                                msg.copy(
+                                    content = msg.content.ifBlank { "（运行已中断，可点击重试）" },
+                                    isStreaming = false
+                                )
+                            } else {
+                                msg
+                            }
+                        }
+                    )
+                    // Force re-subscribe only when still viewing this session and not preserving
+                    // an empty manual-stop placeholder.
+                    val hasPartialOrFinished = !wasCancelled ||
+                        textBuf.isNotEmpty() || reasoningBuf.isNotEmpty() || toolSteps.isNotEmpty()
+                    if (hasPartialOrFinished) {
+                        resyncMessageObserver(sessionId)
+                    }
+                }
             }
         }
     }
@@ -851,6 +921,10 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
 
     private fun ensureMessageObserver(sessionId: String) {
         if (messageObserverJob?.isActive == true && _uiState.value.currentSessionId == sessionId) return
+        resyncMessageObserver(sessionId)
+    }
+
+    private fun resyncMessageObserver(sessionId: String) {
         messageObserverJob?.cancel()
         messageObserverJob = viewModelScope.launch {
             container.database.chatDao().observeMessages(sessionId).collect { entities ->
@@ -974,11 +1048,23 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
         )
     }
 
-    private fun ChatMessageEntity.toStoredHistoryItem(imageBase64List: List<String>): StoredHistoryItem {
+    private fun ChatMessageEntity.toStoredHistoryItem(imageBase64List: List<String>): StoredHistoryItem? {
+        val meta = parseUiMeta(uiMetaJson)
+        // Error notices are UI-only; replaying them as assistant turns pollutes later prompts.
+        val trimmedContent = content.trimStart()
+        val isLegacyError = role == "assistant" && toolCallsJson.isNullOrBlank() && (
+            trimmedContent.startsWith("⚠️ 运行异常：") ||
+                trimmedContent.startsWith("⚠️ 请先在") ||
+                trimmedContent.startsWith("⚠️ 网络") ||
+                trimmedContent.startsWith("⚠️ HTTP ") ||
+                trimmedContent.startsWith("⚠️ 模型")
+            )
+        if (meta["isError"] == "true" || isLegacyError) {
+            return null
+        }
         val parsedCalls = toolCallsJson?.let {
             runCatching { json.decodeFromString<List<ToolCallRequest>>(it) }.getOrNull()
         }
-        val meta = parseUiMeta(uiMetaJson)
         val isSummary = meta["isCompactionSummary"] == "true"
         val compactedIds = if (isSummary) parseCompactedIds(meta) else emptySet()
         return StoredHistoryItem(

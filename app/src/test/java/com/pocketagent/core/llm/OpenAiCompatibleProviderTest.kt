@@ -5,6 +5,8 @@ import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
+import java.util.concurrent.TimeUnit
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -339,5 +341,96 @@ class OpenAiCompatibleProviderTest {
         val secondReqBody = server.takeRequest().body.readUtf8()
         assertTrue(firstReqBody.contains("\"reasoning_effort\":\"medium\""))
         assertTrue(!secondReqBody.contains("reasoning_effort"))
+    }
+
+    @Test
+    fun streamChat_settlesAfterFinishReasonWithoutDone() = runTest {
+        val firstChunk = """data: {"choices":[{"delta":{"content":"你好"},"finish_reason":"stop"}]}""" + "\n\n"
+        val stalledTail = ": " + "k".repeat(200) + "\n\n"
+        val fullBody = firstChunk + stalledTail
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/event-stream")
+                .setChunkedBody(fullBody, firstChunk.toByteArray().size)
+                .throttleBody(firstChunk.toByteArray().size.toLong(), 5, TimeUnit.SECONDS)
+        )
+        val profile = ModelProfile(
+            id = "settle1",
+            name = "Settle",
+            type = ProviderType.OPENAI_COMPATIBLE,
+            baseUrl = server.url("/v1").toString().trimEnd('/'),
+            modelId = "settle-chat"
+        )
+        val provider = OpenAiCompatibleProvider(
+            profile = profile,
+            apiKey = null,
+            httpClient = OkHttpClient(),
+            finishSettleMs = 150L
+        )
+        val events = provider.streamChat(
+            messages = listOf(AgentMessage(role = "user", content = "hi")),
+            tools = emptyList()
+        ).toList()
+
+        val text = events.filterIsInstance<LlmStreamEvent.TextDelta>().joinToString("") { it.text }
+        assertEquals("你好", text)
+        assertTrue(events.none { it is LlmStreamEvent.Error })
+        assertTrue(events.last() is LlmStreamEvent.Done)
+    }
+
+    @Test
+    fun streamChat_treatsDisconnectAfterFinishReasonAsCompletion() = runTest {
+        val sse = """data: {"choices":[{"delta":{"content":"已完成"},"finish_reason":"stop"}]}""" +
+            "\n\n: " + "x".repeat(4000) + "\n\n"
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody(sse)
+                .setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY)
+        )
+        val profile = ModelProfile(
+            id = "eof1",
+            name = "Eof",
+            type = ProviderType.OPENAI_COMPATIBLE,
+            baseUrl = server.url("/v1").toString().trimEnd('/'),
+            modelId = "eof-chat"
+        )
+        val provider = OpenAiCompatibleProvider(
+            profile = profile,
+            apiKey = null,
+            httpClient = OkHttpClient(),
+            finishSettleMs = 5_000L
+        )
+        val events = provider.streamChat(
+            messages = listOf(AgentMessage(role = "user", content = "hi")),
+            tools = emptyList()
+        ).toList()
+
+        val text = events.filterIsInstance<LlmStreamEvent.TextDelta>().joinToString("") { it.text }
+        assertEquals("已完成", text)
+        assertTrue(events.none { it is LlmStreamEvent.Error })
+        assertTrue(events.last() is LlmStreamEvent.Done)
+    }
+
+    @Test
+    fun streamChat_invalidBaseUrlEmitsConfigError() = runTest {
+        val profile = ModelProfile(
+            id = "bad1",
+            name = "Bad",
+            type = ProviderType.OPENAI_COMPATIBLE,
+            baseUrl = "not a valid url",
+            modelId = "bad-chat"
+        )
+        val provider = OpenAiCompatibleProvider(profile, apiKey = null, httpClient = OkHttpClient())
+        val events = provider.streamChat(
+            messages = listOf(AgentMessage(role = "user", content = "hi")),
+            tools = emptyList()
+        ).toList()
+
+        val err = events.filterIsInstance<LlmStreamEvent.Error>().single()
+        assertEquals("CONFIG_ERROR", err.code)
+        assertTrue(!err.retryable)
     }
 }

@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
@@ -22,8 +23,12 @@ import android.speech.SpeechRecognizer
 import android.text.InputType
 import android.text.TextUtils
 import android.util.TypedValue
+import android.view.ActionMode
+import android.view.ContextThemeWrapper
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.Menu
+import android.view.MenuInflater
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -35,6 +40,8 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.PopupMenu
+import android.widget.PopupWindow
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.core.content.ContextCompat
@@ -88,6 +95,9 @@ class FloatingOverlayManager(
     private var outputScrollView: MaxHeightScrollView? = null
     private var flexSpacerView: View? = null
     private var outputTextView: TextView? = null
+    private var activeActionMode: ActionMode? = null
+    private var selectionPopupWindow: PopupWindow? = null
+    private var selectionPopupReshowRunnable: Runnable? = null
     private var inputEditView: EditText? = null
     private var voiceBtnView: TextView? = null
     private var sendBtnView: TextView? = null
@@ -226,12 +236,18 @@ class FloatingOverlayManager(
         val scroll = outputScrollView ?: return
         val tv = outputTextView ?: return
         if (text.isBlank()) {
-            tv.text = ""
+            if (!tv.text.isNullOrEmpty()) {
+                activeActionMode?.finish()
+                tv.text = ""
+            }
             scroll.visibility = View.GONE
         } else {
             scroll.visibility = View.VISIBLE
-            tv.text = text
-            if (scrollToBottom) {
+            val changed = tv.text?.toString() != text
+            if (changed) {
+                tv.text = text
+            }
+            if (scrollToBottom && changed && activeActionMode == null) {
                 scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
             }
         }
@@ -666,7 +682,7 @@ class FloatingOverlayManager(
         previewHideRunnable = null
     }
 
-    private fun setWindowFocusable(focusable: Boolean) {
+    private fun setWindowFocusable(focusable: Boolean, focusInput: Boolean = focusable) {
         val bubble = bubbleContainer ?: return
         val lp = bubbleParams ?: return
         val alwaysOnFlags =
@@ -674,28 +690,317 @@ class FloatingOverlayManager(
                 WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
         val currentlyFocusable = (lp.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) == 0
         val hasAlwaysOn = (lp.flags and alwaysOnFlags) == alwaysOnFlags
-        if (currentlyFocusable == focusable && hasAlwaysOn) {
-            if (focusable && isBubbleAttached) {
-                inputEditView?.requestFocus()
-                showSoftKeyboard()
+        if (!focusable) {
+            activeActionMode?.finish()
+            dismissSelectionPopup()
+        } else if (focusInput) {
+            activeActionMode?.finish()
+        }
+
+        val needsLayoutUpdate = (currentlyFocusable != focusable) || !hasAlwaysOn
+        if (needsLayoutUpdate) {
+            lp.flags = if (focusable) {
+                (lp.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()) or alwaysOnFlags
+            } else {
+                lp.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or alwaysOnFlags
             }
-            return
+            if (isBubbleAttached) {
+                runCatching { windowManager?.updateViewLayout(bubble, lp) }
+            }
         }
-        lp.flags = if (focusable) {
-            (lp.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()) or alwaysOnFlags
-        } else {
-            lp.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or alwaysOnFlags
-        }
-        if (isBubbleAttached) {
-            runCatching { windowManager?.updateViewLayout(bubble, lp) }
-        }
+
         if (focusable && isBubbleAttached) {
-            inputEditView?.requestFocus()
-            inputEditView?.postDelayed({ showSoftKeyboard() }, 60L)
+            if (focusInput) {
+                inputEditView?.requestFocus()
+                if (needsLayoutUpdate) {
+                    inputEditView?.postDelayed({ showSoftKeyboard() }, 60L)
+                } else {
+                    showSoftKeyboard()
+                }
+            } else {
+                hideSoftKeyboard()
+                inputEditView?.clearFocus()
+            }
         } else {
             hideSoftKeyboard()
             inputEditView?.clearFocus()
+            outputTextView?.clearFocus()
         }
+    }
+
+    private fun dismissSelectionPopup() {
+        selectionPopupReshowRunnable?.let { mainHandler.removeCallbacks(it) }
+        selectionPopupReshowRunnable = null
+        selectionPopupWindow?.let { popup ->
+            runCatching { popup.dismiss() }
+        }
+        selectionPopupWindow = null
+    }
+
+    private fun startOverlayActionMode(
+        targetView: View,
+        callback: ActionMode.Callback,
+        type: Int
+    ): ActionMode? {
+        activeActionMode?.finish()
+        dismissSelectionPopup()
+        val themedCtx = ContextThemeWrapper(context, android.R.style.Theme_Material)
+        val menu = PopupMenu(themedCtx, targetView).menu
+        val inflater = MenuInflater(themedCtx)
+
+        val mode = object : ActionMode() {
+            private var modeTitle: CharSequence? = null
+            private var modeSubtitle: CharSequence? = null
+            private var modeCustomView: View? = null
+            private var finished: Boolean = false
+
+            init {
+                this.type = type
+            }
+
+            override fun setTitle(title: CharSequence?) {
+                modeTitle = title
+            }
+
+            override fun setTitle(resId: Int) {
+                modeTitle = context.getString(resId)
+            }
+
+            override fun setSubtitle(subtitle: CharSequence?) {
+                modeSubtitle = subtitle
+            }
+
+            override fun setSubtitle(resId: Int) {
+                modeSubtitle = context.getString(resId)
+            }
+
+            override fun setCustomView(view: View?) {
+                modeCustomView = view
+            }
+
+            override fun invalidate() {
+                callback.onPrepareActionMode(this, menu)
+                showOrUpdateSelectionPopup(targetView, this, callback, menu)
+            }
+
+            override fun invalidateContentRect() {
+                repositionSelectionPopup(targetView, this, callback)
+            }
+
+            override fun hide(duration: Long) {
+                selectionPopupReshowRunnable?.let { mainHandler.removeCallbacks(it) }
+                selectionPopupReshowRunnable = null
+                val popup = selectionPopupWindow ?: return
+                if (duration == 0L) {
+                    popup.contentView?.visibility = View.VISIBLE
+                    repositionSelectionPopup(targetView, this, callback)
+                } else {
+                    popup.contentView?.visibility = View.INVISIBLE
+                    val delayMs = if (duration == ActionMode.DEFAULT_HIDE_DURATION.toLong()) {
+                        ViewConfiguration.getDefaultActionModeHideDuration()
+                    } else {
+                        duration.coerceIn(100L, 2_000L)
+                    }
+                    val runnable = Runnable {
+                        selectionPopupReshowRunnable = null
+                        if (activeActionMode === this) {
+                            selectionPopupWindow?.contentView?.visibility = View.VISIBLE
+                            repositionSelectionPopup(targetView, this, callback)
+                        }
+                    }
+                    selectionPopupReshowRunnable = runnable
+                    mainHandler.postDelayed(runnable, delayMs)
+                }
+            }
+
+            override fun finish() {
+                if (finished) return
+                finished = true
+                if (activeActionMode === this) {
+                    activeActionMode = null
+                    dismissSelectionPopup()
+                }
+                callback.onDestroyActionMode(this)
+            }
+
+            override fun getMenu(): Menu = menu
+            override fun getTitle(): CharSequence? = modeTitle
+            override fun getSubtitle(): CharSequence? = modeSubtitle
+            override fun getCustomView(): View? = modeCustomView
+            override fun getMenuInflater(): MenuInflater = inflater
+        }
+
+        if (!callback.onCreateActionMode(mode, menu)) {
+            return null
+        }
+        callback.onPrepareActionMode(mode, menu)
+        activeActionMode = mode
+        showOrUpdateSelectionPopup(targetView, mode, callback, menu)
+        return mode
+    }
+
+    private fun buildSelectionPopupBar(
+        mode: ActionMode,
+        callback: ActionMode.Callback,
+        menu: Menu
+    ): LinearLayout? {
+        val orderedItems = listOf(
+            android.R.id.copy to "复制",
+            android.R.id.cut to "剪切",
+            android.R.id.paste to "粘贴",
+            android.R.id.selectAll to "全选"
+        )
+        val visibleItems = orderedItems.mapNotNull { (itemId, label) ->
+            val item = menu.findItem(itemId)
+            if (item != null && item.isVisible) Triple(itemId, label, item) else null
+        }
+        if (visibleItems.isEmpty()) return null
+
+        val bar = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            elevation = dp(8).toFloat()
+            setPadding(dp(4), dp(2), dp(4), dp(2))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#FF2B2A26"))
+                cornerRadius = dp(20).toFloat()
+                setStroke(dp(1), Color.parseColor("#38FFFFFF"))
+            }
+        }
+        visibleItems.forEachIndexed { index, (itemId, label, item) ->
+            if (index > 0) {
+                val divider = View(context).apply {
+                    setBackgroundColor(Color.parseColor("#26FFFFFF"))
+                    layoutParams = LinearLayout.LayoutParams(dp(1), dp(14))
+                }
+                bar.addView(divider)
+            }
+            val btn = TextView(context).apply {
+                text = label
+                maxLines = 1
+                isSingleLine = true
+                setTextColor(Color.parseColor("#F7F5F0"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                typeface = if (itemId == android.R.id.copy) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                setPadding(dp(11), dp(7), dp(11), dp(7))
+                setOnClickListener {
+                    callback.onActionItemClicked(mode, item)
+                    if (itemId == android.R.id.copy) {
+                        applyStatusText("已复制选中内容")
+                    }
+                }
+            }
+            bar.addView(btn)
+        }
+        return bar
+    }
+
+    private fun computeSelectionPopupPosition(
+        targetView: View,
+        mode: ActionMode,
+        callback: ActionMode.Callback,
+        popupW: Int,
+        popupH: Int
+    ): Pair<Int, Int> {
+        val m = readScreenMetrics()
+        val loc = IntArray(2)
+        targetView.getLocationOnScreen(loc)
+        val contentRect = Rect()
+        if (callback is ActionMode.Callback2) {
+            callback.onGetContentRect(mode, targetView, contentRect)
+        }
+        val selLeft: Int
+        val selTop: Int
+        val selRight: Int
+        val selBottom: Int
+        if (!contentRect.isEmpty) {
+            selLeft = loc[0] + contentRect.left
+            selTop = loc[1] + contentRect.top
+            selRight = loc[0] + contentRect.right
+            selBottom = loc[1] + contentRect.bottom
+        } else {
+            selLeft = loc[0]
+            selTop = loc[1]
+            selRight = loc[0] + targetView.width
+            selBottom = loc[1] + targetView.height
+        }
+        return OverlayPositionCalculator.computeFloatingToolbarPosition(
+            selLeft = selLeft,
+            selTop = selTop,
+            selRight = selRight,
+            selBottom = selBottom,
+            popupW = popupW,
+            popupH = popupH,
+            marginPx = dp(10),
+            screenW = m.screenW,
+            screenH = m.screenH,
+            safeLeft = m.safeLeft,
+            safeTop = m.safeTop,
+            safeRight = m.safeRight,
+            safeBottom = m.safeBottom
+        )
+    }
+
+    private fun showOrUpdateSelectionPopup(
+        targetView: View,
+        mode: ActionMode,
+        callback: ActionMode.Callback,
+        menu: Menu
+    ) {
+        if (!isBubbleAttached || !targetView.isAttachedToWindow) {
+            dismissSelectionPopup()
+            return
+        }
+        val bar = buildSelectionPopupBar(mode, callback, menu)
+        if (bar == null) {
+            dismissSelectionPopup()
+            return
+        }
+        bar.measure(
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        )
+        val popupW = bar.measuredWidth
+        val popupH = bar.measuredHeight
+        val (x, y) = computeSelectionPopupPosition(targetView, mode, callback, popupW, popupH)
+
+        val existing = selectionPopupWindow
+        if (existing != null && existing.isShowing) {
+            existing.contentView = bar
+            runCatching { existing.update(x, y, popupW, popupH) }
+            return
+        }
+        dismissSelectionPopup()
+        val popup = PopupWindow(
+            bar,
+            popupW,
+            popupH,
+            false
+        ).apply {
+            isOutsideTouchable = false
+            isClippingEnabled = true
+            elevation = dp(8).toFloat()
+        }
+        selectionPopupWindow = popup
+        runCatching {
+            popup.showAtLocation(targetView, Gravity.NO_GRAVITY, x, y)
+        }.onFailure {
+            selectionPopupWindow = null
+        }
+    }
+
+    private fun repositionSelectionPopup(
+        targetView: View,
+        mode: ActionMode,
+        callback: ActionMode.Callback
+    ) {
+        val popup = selectionPopupWindow ?: return
+        if (!popup.isShowing || !isBubbleAttached || !targetView.isAttachedToWindow) return
+        val content = popup.contentView ?: return
+        val popupW = content.measuredWidth.takeIf { it > 0 } ?: popup.width
+        val popupH = content.measuredHeight.takeIf { it > 0 } ?: popup.height
+        val (x, y) = computeSelectionPopupPosition(targetView, mode, callback, popupW, popupH)
+        runCatching { popup.update(x, y, popupW, popupH) }
     }
 
     private fun showSoftKeyboard() {
@@ -909,6 +1214,9 @@ class FloatingOverlayManager(
     }
 
     private fun hideInternal() {
+        activeActionMode?.finish()
+        activeActionMode = null
+        dismissSelectionPopup()
         dockAnimator?.cancel()
         dockAnimator = null
         stopVoiceRecognition(resetLabel = false)
@@ -961,7 +1269,8 @@ class FloatingOverlayManager(
         context: Context,
         private val onOutsideTouch: () -> Unit,
         private val isWindowFocusable: () -> Boolean,
-        private val onBackPressed: () -> Unit
+        private val onBackPressed: () -> Unit,
+        private val onStartActionMode: (View, ActionMode.Callback, Int) -> ActionMode?
     ) : FrameLayout(context) {
         override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
             if (ev.action == MotionEvent.ACTION_OUTSIDE) {
@@ -981,6 +1290,17 @@ class FloatingOverlayManager(
             }
             return super.dispatchKeyEvent(event)
         }
+
+        override fun startActionModeForChild(
+            originalView: View,
+            callback: ActionMode.Callback
+        ): ActionMode? = onStartActionMode(originalView, callback, ActionMode.TYPE_PRIMARY)
+
+        override fun startActionModeForChild(
+            originalView: View,
+            callback: ActionMode.Callback,
+            type: Int
+        ): ActionMode? = onStartActionMode(originalView, callback, type)
     }
 
     private class MaxHeightScrollView(
@@ -1008,15 +1328,19 @@ class FloatingOverlayManager(
         val mascotSize = dp(MASCOT_SIZE_DP)
         val bubbleW = dp(BUBBLE_WIDTH_DP)
 
+        val themedContext = ContextThemeWrapper(context, android.R.style.Theme_Material)
         val bubbleBg = SpeechBubbleDrawable(density)
         val bubble = OverlayBubbleFrameLayout(
-            context = context,
+            context = themedContext,
             onOutsideTouch = { setWindowFocusable(false) },
             isWindowFocusable = {
                 val flags = bubbleParams?.flags ?: WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                 (flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) == 0
             },
-            onBackPressed = { setWindowFocusable(false) }
+            onBackPressed = { setWindowFocusable(false) },
+            onStartActionMode = { targetView, callback, type ->
+                startOverlayActionMode(targetView, callback, type)
+            }
         ).apply {
             background = bubbleBg
             elevation = dp(6).toFloat()
@@ -1139,7 +1463,7 @@ class FloatingOverlayManager(
         }
         bubbleContent.addView(status)
 
-        val outputScroll = MaxHeightScrollView(context, dp(168)).apply {
+        val outputScroll = MaxHeightScrollView(themedContext, dp(168)).apply {
             visibility = View.GONE
             isVerticalScrollBarEnabled = true
             overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
@@ -1156,14 +1480,22 @@ class FloatingOverlayManager(
             }
             setPadding(dp(8), dp(6), dp(8), dp(6))
         }
-        val outputTv = TextView(context).apply {
+        val outputTv = TextView(themedContext).apply {
             setTextColor(Color.parseColor("#F7F5F0"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             setLineSpacing(dp(2).toFloat(), 1f)
+            setTextIsSelectable(true)
+            highlightColor = Color.parseColor("#66D97757")
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
+            setOnTouchListener { _, event ->
+                if (event.action == MotionEvent.ACTION_DOWN) {
+                    setWindowFocusable(focusable = true, focusInput = false)
+                }
+                false
+            }
         }
         outputScroll.addView(outputTv)
         bubbleContent.addView(outputScroll)
@@ -1274,7 +1606,7 @@ class FloatingOverlayManager(
                 topMargin = dp(8)
             }
         }
-        val inputEdit = EditText(context).apply {
+        val inputEdit = EditText(themedContext).apply {
             hint = "发消息…"
             setHintTextColor(Color.parseColor("#8C877D"))
             setTextColor(Color.parseColor("#F7F5F0"))

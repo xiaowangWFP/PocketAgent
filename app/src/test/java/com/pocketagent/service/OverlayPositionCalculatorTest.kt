@@ -280,4 +280,63 @@ class OverlayPositionCalculatorTest {
             )
         )
     }
+
+    @Test
+    fun floatingToolbar_centersAboveSelectionWhenRoomAvailable() {
+        val (x, y) = OverlayPositionCalculator.computeFloatingToolbarPosition(
+            selLeft = 300,
+            selTop = 600,
+            selRight = 540,
+            selBottom = 660,
+            popupW = 240,
+            popupH = 96,
+            marginPx = 20,
+            screenW = screenW,
+            screenH = screenH,
+            safeLeft = safeLeft,
+            safeTop = safeTop,
+            safeRight = safeRight,
+            safeBottom = safeBottom
+        )
+        assertEquals(300, x)
+        assertEquals(600 - 96 - 20, y)
+    }
+
+    @Test
+    fun floatingToolbar_flipsBelowSelectionNearTopAndClampsEdges() {
+        val (leftX, belowY) = OverlayPositionCalculator.computeFloatingToolbarPosition(
+            selLeft = 10,
+            selTop = 110,
+            selRight = 90,
+            selBottom = 170,
+            popupW = 260,
+            popupH = 96,
+            marginPx = 20,
+            screenW = screenW,
+            screenH = screenH,
+            safeLeft = safeLeft,
+            safeTop = safeTop,
+            safeRight = safeRight,
+            safeBottom = safeBottom
+        )
+        assertEquals(safeLeft, leftX)
+        assertEquals(170 + 20, belowY)
+
+        val (rightX, _) = OverlayPositionCalculator.computeFloatingToolbarPosition(
+            selLeft = 980,
+            selTop = 500,
+            selRight = 1070,
+            selBottom = 560,
+            popupW = 260,
+            popupH = 96,
+            marginPx = 20,
+            screenW = screenW,
+            screenH = screenH,
+            safeLeft = safeLeft,
+            safeTop = safeTop,
+            safeRight = safeRight,
+            safeBottom = safeBottom
+        )
+        assertEquals(screenW - safeRight - 260, rightX)
+    }
 }

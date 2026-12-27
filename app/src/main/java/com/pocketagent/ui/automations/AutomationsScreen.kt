@@ -28,6 +28,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Delete
@@ -316,14 +317,16 @@ private fun ScheduledTaskCard(
                 PocketSwitch(checked = task.enabled, onCheckedChange = onToggle)
             }
 
-            Text(
-                text = task.prompt,
-                fontSize = 12.5.sp,
-                lineHeight = 18.sp,
-                color = colors.text2,
-                maxLines = 3,
-                overflow = TextOverflow.Ellipsis
-            )
+            SelectionContainer {
+                Text(
+                    text = task.prompt,
+                    fontSize = 12.5.sp,
+                    lineHeight = 18.sp,
+                    color = colors.text2,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
 
             if (!task.lastSummary.isNullOrBlank()) {
                 Surface(
@@ -331,14 +334,16 @@ private fun ScheduledTaskCard(
                     shape = RoundedCornerShape(10.dp),
                     color = colors.bg
                 ) {
-                    Text(
-                        text = "上次（${task.lastStatus ?: "已完成"}）：${task.lastSummary}",
-                        fontSize = 11.5.sp,
-                        color = colors.text2,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                    )
+                    SelectionContainer {
+                        Text(
+                            text = "上次（${task.lastStatus ?: "已完成"}）：${task.lastSummary}",
+                            fontSize = 11.5.sp,
+                            color = colors.text2,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
                 }
             }
 

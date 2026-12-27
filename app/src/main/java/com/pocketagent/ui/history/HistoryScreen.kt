@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
@@ -297,12 +298,14 @@ private fun MemoryCard(
             modifier = Modifier.padding(horizontal = 13.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text(
-                text = mem.content,
-                fontSize = 13.5.sp,
-                lineHeight = 21.sp,
-                color = colors.text
-            )
+            SelectionContainer {
+                Text(
+                    text = mem.content,
+                    fontSize = 13.5.sp,
+                    lineHeight = 21.sp,
+                    color = colors.text
+                )
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,

@@ -19,6 +19,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.DisableSelection
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -316,10 +318,11 @@ fun MarkdownText(
         }
     }
 
-    Column(
-        modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
+    SelectionContainer(modifier = modifier) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
         for (block in blocks) {
             when (block) {
                 is MarkdownBlock.Heading -> {
@@ -349,31 +352,33 @@ fun MarkdownText(
                         border = BorderStroke(1.dp, borderColor)
                     ) {
                         Column(modifier = Modifier.fillMaxWidth()) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 10.dp, vertical = 5.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = block.language.ifBlank { "code" },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = pocketColors.text3,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Text(
-                                    text = if (copied) "已复制" else "复制",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Medium,
-                                    color = if (copied) pocketColors.success else linkColor,
+                            DisableSelection {
+                                Row(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .clickable {
-                                            clipboard.setText(AnnotatedString(block.code))
-                                            copied = true
-                                        }
-                                        .padding(horizontal = 6.dp, vertical = 2.dp)
-                                )
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = block.language.ifBlank { "code" },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = pocketColors.text3,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Text(
+                                        text = if (copied) "已复制" else "复制",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Medium,
+                                        color = if (copied) pocketColors.success else linkColor,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .clickable {
+                                                clipboard.setText(AnnotatedString(block.code))
+                                                copied = true
+                                            }
+                                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
                             }
                             HorizontalDivider(color = borderColor)
                             Box(
@@ -493,6 +498,7 @@ fun MarkdownText(
                     )
                 }
             }
+        }
         }
     }
 }

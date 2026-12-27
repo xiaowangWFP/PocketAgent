@@ -144,4 +144,38 @@ object OverlayPositionCalculator {
             else -> modeAtMost to maxHeightPx
         }
     }
+
+    /**
+     * Positions a floating text-selection toolbar centered above the selection rect,
+     * flipping below when there isn't enough room under `safeTop`, and clamping horizontally
+     * within safe screen bounds.
+     */
+    fun computeFloatingToolbarPosition(
+        selLeft: Int,
+        selTop: Int,
+        selRight: Int,
+        selBottom: Int,
+        popupW: Int,
+        popupH: Int,
+        marginPx: Int,
+        screenW: Int,
+        screenH: Int,
+        safeLeft: Int,
+        safeTop: Int,
+        safeRight: Int,
+        safeBottom: Int
+    ): Pair<Int, Int> {
+        val maxX = (screenW - safeRight - popupW).coerceAtLeast(safeLeft)
+        val idealX = (selLeft + selRight) / 2 - popupW / 2
+        val x = idealX.coerceIn(safeLeft, maxX)
+
+        val maxY = (screenH - safeBottom - popupH).coerceAtLeast(safeTop)
+        val aboveY = selTop - popupH - marginPx
+        val y = if (aboveY >= safeTop) {
+            aboveY
+        } else {
+            (selBottom + marginPx).coerceIn(safeTop, maxY)
+        }
+        return x to y
+    }
 }

@@ -24,6 +24,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -1333,13 +1334,15 @@ private fun UserBubble(
             border = BorderStroke(1.dp, colors.borderSoft),
             modifier = Modifier.widthIn(max = 300.dp)
         ) {
-            Text(
-                text = text,
-                fontSize = 14.sp,
-                lineHeight = 21.sp,
-                color = colors.text,
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp)
-            )
+            SelectionContainer {
+                Text(
+                    text = text,
+                    fontSize = 14.sp,
+                    lineHeight = 21.sp,
+                    color = colors.text,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp)
+                )
+            }
         }
     }
 }
@@ -1765,13 +1768,15 @@ private fun ThinkingProcessBlock(
                         when (item) {
                             is ThinkingTraceItem.Thought -> {
                                 if (item.text.isNotBlank()) {
-                                    Text(
-                                        text = item.text,
-                                        fontSize = 12.5.sp,
-                                        lineHeight = 19.sp,
-                                        fontStyle = FontStyle.Italic,
-                                        color = colors.text2
-                                    )
+                                    SelectionContainer {
+                                        Text(
+                                            text = item.text,
+                                            fontSize = 12.5.sp,
+                                            lineHeight = 19.sp,
+                                            fontStyle = FontStyle.Italic,
+                                            color = colors.text2
+                                        )
+                                    }
                                 }
                             }
                             is ThinkingTraceItem.ToolCall -> {
@@ -1850,20 +1855,22 @@ private fun ThinkingProcessBlock(
                                                         fontWeight = FontWeight.SemiBold,
                                                         color = colors.text3
                                                     )
-                                                    Text(
-                                                        text = item.argumentsJson,
-                                                        fontFamily = FontFamily.Monospace,
-                                                        fontSize = 10.sp,
-                                                        lineHeight = 14.5.sp,
-                                                        color = colors.text2,
-                                                        maxLines = 6,
-                                                        overflow = TextOverflow.Ellipsis,
-                                                        modifier = Modifier
-                                                            .fillMaxWidth()
-                                                            .clip(RoundedCornerShape(6.dp))
-                                                            .background(colors.codeBg)
-                                                            .padding(6.dp)
-                                                    )
+                                                    SelectionContainer {
+                                                        Text(
+                                                            text = item.argumentsJson,
+                                                            fontFamily = FontFamily.Monospace,
+                                                            fontSize = 10.sp,
+                                                            lineHeight = 14.5.sp,
+                                                            color = colors.text2,
+                                                            maxLines = 6,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                            modifier = Modifier
+                                                                .fillMaxWidth()
+                                                                .clip(RoundedCornerShape(6.dp))
+                                                                .background(colors.codeBg)
+                                                                .padding(6.dp)
+                                                        )
+                                                    }
                                                 }
                                                 if (item.outputPreview.isNotBlank()) {
                                                     Text(
@@ -1872,20 +1879,22 @@ private fun ThinkingProcessBlock(
                                                         fontWeight = FontWeight.SemiBold,
                                                         color = colors.text3
                                                     )
-                                                    Text(
-                                                        text = item.outputPreview,
-                                                        fontFamily = FontFamily.Monospace,
-                                                        fontSize = 10.sp,
-                                                        lineHeight = 14.5.sp,
-                                                        color = colors.text2,
-                                                        maxLines = 8,
-                                                        overflow = TextOverflow.Ellipsis,
-                                                        modifier = Modifier
-                                                            .fillMaxWidth()
-                                                            .clip(RoundedCornerShape(6.dp))
-                                                            .background(colors.codeBg)
-                                                            .padding(6.dp)
-                                                    )
+                                                    SelectionContainer {
+                                                        Text(
+                                                            text = item.outputPreview,
+                                                            fontFamily = FontFamily.Monospace,
+                                                            fontSize = 10.sp,
+                                                            lineHeight = 14.5.sp,
+                                                            color = colors.text2,
+                                                            maxLines = 8,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                            modifier = Modifier
+                                                                .fillMaxWidth()
+                                                                .clip(RoundedCornerShape(6.dp))
+                                                                .background(colors.codeBg)
+                                                                .padding(6.dp)
+                                                        )
+                                                    }
                                                 }
                                             }
                                         }

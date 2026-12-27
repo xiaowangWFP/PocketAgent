@@ -121,4 +121,27 @@ object OverlayPositionCalculator {
             tailCenterYInBubble = tailCenterYInBubble
         )
     }
+
+    /**
+     * Resolves the effective `(mode, size)` for a bounded ScrollView so that unbounded
+     * `maxHeightPx` (used when the user resizes the bubble to a fixed height) preserves
+     * the parent LinearLayout's `EXACTLY remainingHeight` constraint instead of expanding
+     * past sibling rows like the input/send bar.
+     */
+    fun resolveConstrainedHeight(
+        specMode: Int,
+        specSize: Int,
+        maxHeightPx: Int,
+        modeExactly: Int,
+        modeAtMost: Int
+    ): Pair<Int, Int> {
+        if (maxHeightPx <= 0 || maxHeightPx == Int.MAX_VALUE) {
+            return specMode to specSize
+        }
+        return when (specMode) {
+            modeExactly -> modeExactly to minOf(specSize, maxHeightPx)
+            modeAtMost -> modeAtMost to minOf(specSize, maxHeightPx)
+            else -> modeAtMost to maxHeightPx
+        }
+    }
 }

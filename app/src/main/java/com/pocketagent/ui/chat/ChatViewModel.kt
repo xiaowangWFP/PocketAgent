@@ -939,6 +939,11 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                     if (sid != null && hasPartialOrFinished) {
                         resyncMessageObserver(sid)
                     }
+                } else if (_uiState.value.isRunning && runJob?.isActive != true) {
+                    _uiState.value = _uiState.value.copy(
+                        isRunning = false,
+                        activeToolHint = null
+                    )
                 }
             }
         }

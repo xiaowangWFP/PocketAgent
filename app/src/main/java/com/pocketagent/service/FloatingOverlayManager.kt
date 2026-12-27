@@ -23,6 +23,7 @@ import android.text.InputType
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -242,6 +243,7 @@ class FloatingOverlayManager(
         val spacer = flexSpacerView
         val content = bubbleContentView
         val customHeight = savedBubbleHeightDp > 0
+        val prevMaxHeight = scroll.maxHeightPx
         val desiredContentH = if (customHeight) {
             FrameLayout.LayoutParams.MATCH_PARENT
         } else {
@@ -275,6 +277,9 @@ class FloatingOverlayManager(
                 ).apply { topMargin = dp(6) }
             }
             spacer?.visibility = View.GONE
+        }
+        if (scroll.maxHeightPx != prevMaxHeight) {
+            scroll.requestLayout()
         }
     }
 
@@ -369,6 +374,7 @@ class FloatingOverlayManager(
             stopBtnView?.visibility = if (isAgentRunning) View.VISIBLE else View.GONE
             outputTextView?.text = "侧拉图标贴边可露出半个头像，轻点恢复；支持直接打字或语音发送指令，并在此实时查看输出。"
             outputScrollView?.visibility = View.VISIBLE
+            syncBubbleHeightLayout()
             mascotView?.setSpeaking(true)
             expandBubble(undock = true)
             val runnable = Runnable {
@@ -378,6 +384,7 @@ class FloatingOverlayManager(
                     if (!isAgentRunning) {
                         outputTextView?.text = ""
                         outputScrollView?.visibility = View.GONE
+                        syncBubbleHeightLayout()
                         collapseBubble()
                     } else if (isAppInForeground) {
                         collapseBubble()
@@ -534,10 +541,6 @@ class FloatingOverlayManager(
         val maxBubbleH = (m.screenH - m.safeTop - m.safeBottom).coerceAtLeast(dp(120))
 
         val bubbleH = if (targetH > 0) {
-            bubble.measure(
-                View.MeasureSpec.makeMeasureSpec(bubbleW, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(targetH, View.MeasureSpec.EXACTLY)
-            )
             targetH
         } else {
             // Total horizontal padding is identical for both tail sides (12dp + 20dp), so height measurement
@@ -666,8 +669,12 @@ class FloatingOverlayManager(
     private fun setWindowFocusable(focusable: Boolean) {
         val bubble = bubbleContainer ?: return
         val lp = bubbleParams ?: return
+        val alwaysOnFlags =
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
         val currentlyFocusable = (lp.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) == 0
-        if (currentlyFocusable == focusable) {
+        val hasAlwaysOn = (lp.flags and alwaysOnFlags) == alwaysOnFlags
+        if (currentlyFocusable == focusable && hasAlwaysOn) {
             if (focusable && isBubbleAttached) {
                 inputEditView?.requestFocus()
                 showSoftKeyboard()
@@ -675,9 +682,9 @@ class FloatingOverlayManager(
             return
         }
         lp.flags = if (focusable) {
-            lp.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
+            (lp.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()) or alwaysOnFlags
         } else {
-            lp.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+            lp.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or alwaysOnFlags
         }
         if (isBubbleAttached) {
             runCatching { windowManager?.updateViewLayout(bubble, lp) }
@@ -950,13 +957,46 @@ class FloatingOverlayManager(
         isResizingBubble = false
     }
 
+    private class OverlayBubbleFrameLayout(
+        context: Context,
+        private val onOutsideTouch: () -> Unit,
+        private val isWindowFocusable: () -> Boolean,
+        private val onBackPressed: () -> Unit
+    ) : FrameLayout(context) {
+        override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+            if (ev.action == MotionEvent.ACTION_OUTSIDE) {
+                onOutsideTouch()
+                return false
+            }
+            return super.dispatchTouchEvent(ev)
+        }
+
+        override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+            if (event.keyCode == KeyEvent.KEYCODE_BACK &&
+                event.action == KeyEvent.ACTION_UP &&
+                isWindowFocusable()
+            ) {
+                onBackPressed()
+                return true
+            }
+            return super.dispatchKeyEvent(event)
+        }
+    }
+
     private class MaxHeightScrollView(
         context: Context,
         var maxHeightPx: Int
     ) : ScrollView(context) {
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-            val constrained = MeasureSpec.makeMeasureSpec(maxHeightPx, MeasureSpec.AT_MOST)
-            super.onMeasure(widthMeasureSpec, constrained)
+            val (effectiveMode, effectiveSize) = OverlayPositionCalculator.resolveConstrainedHeight(
+                specMode = MeasureSpec.getMode(heightMeasureSpec),
+                specSize = MeasureSpec.getSize(heightMeasureSpec),
+                maxHeightPx = maxHeightPx,
+                modeExactly = MeasureSpec.EXACTLY,
+                modeAtMost = MeasureSpec.AT_MOST
+            )
+            val effectiveSpec = MeasureSpec.makeMeasureSpec(effectiveSize, effectiveMode)
+            super.onMeasure(widthMeasureSpec, effectiveSpec)
         }
     }
 
@@ -969,7 +1009,15 @@ class FloatingOverlayManager(
         val bubbleW = dp(BUBBLE_WIDTH_DP)
 
         val bubbleBg = SpeechBubbleDrawable(density)
-        val bubble = FrameLayout(context).apply {
+        val bubble = OverlayBubbleFrameLayout(
+            context = context,
+            onOutsideTouch = { setWindowFocusable(false) },
+            isWindowFocusable = {
+                val flags = bubbleParams?.flags ?: WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                (flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) == 0
+            },
+            onBackPressed = { setWindowFocusable(false) }
+        ).apply {
             background = bubbleBg
             elevation = dp(6).toFloat()
             clipChildren = false
@@ -1263,6 +1311,9 @@ class FloatingOverlayManager(
         }
         val voiceBtn = TextView(context).apply {
             text = "语音"
+            maxLines = 1
+            isSingleLine = true
+            gravity = Gravity.CENTER
             setTextColor(Color.parseColor("#E5E0D6"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.DEFAULT_BOLD
@@ -1282,6 +1333,10 @@ class FloatingOverlayManager(
         }
         val sendBtn = TextView(context).apply {
             text = "发送"
+            maxLines = 1
+            isSingleLine = true
+            minWidth = dp(40)
+            gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.DEFAULT_BOLD
@@ -1290,6 +1345,10 @@ class FloatingOverlayManager(
                 setColor(Color.parseColor("#D97757"))
                 cornerRadius = dp(10).toFloat()
             }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
             setOnClickListener { submitCurrentInput() }
         }
         inputRow.addView(inputEdit)
@@ -1327,10 +1386,14 @@ class FloatingOverlayManager(
             WindowManager.LayoutParams.WRAP_CONTENT,
             winType,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
             PixelFormat.TRANSLUCENT
-        ).also { applyCommonWindowAttrs(it) }
+        ).also {
+            it.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
+            applyCommonWindowAttrs(it)
+        }
 
         mascot.setOnTouchListener(object : View.OnTouchListener {
             var initialX = 0
@@ -1345,6 +1408,7 @@ class FloatingOverlayManager(
                 val dockedX = OverlayPositionCalculator.dockedMascotX(m.screenW, mascotSize)
                 when (event.action) {
                     MotionEvent.ACTION_DOWN -> {
+                        setWindowFocusable(false)
                         dockAnimator?.cancel()
                         initialX = lp.x
                         initialY = lp.y
@@ -1502,6 +1566,7 @@ class FloatingOverlayManager(
                 val m = readScreenMetrics()
                 when (event.action) {
                     MotionEvent.ACTION_DOWN -> {
+                        setWindowFocusable(false)
                         v?.parent?.requestDisallowInterceptTouchEvent(true)
                         isResizingBubble = true
                         resizeHandle.setDragging(true)
@@ -1608,7 +1673,7 @@ class FloatingOverlayManager(
         private const val BUBBLE_WIDTH_DP = 256
         private const val MIN_BUBBLE_WIDTH_DP = 210
         private const val MAX_BUBBLE_WIDTH_DP = 380
-        private const val MIN_BUBBLE_HEIGHT_DP = 140
+        private const val MIN_BUBBLE_HEIGHT_DP = 156
         private const val BUBBLE_GAP_DP = 4
     }
 }

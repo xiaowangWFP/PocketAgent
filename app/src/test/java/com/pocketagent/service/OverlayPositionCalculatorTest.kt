@@ -233,4 +233,51 @@ class OverlayPositionCalculatorTest {
         assertEquals(screenH - safeBottom - startY, resized.height)
         assertEquals(startY, resized.windowY)
     }
+
+    @Test
+    fun resolveConstrainedHeight_preservesParentExactSpecWhenUnbounded() {
+        val modeExactly = 1 shl 30
+        val modeAtMost = Int.MIN_VALUE
+        val (mode, size) = OverlayPositionCalculator.resolveConstrainedHeight(
+            specMode = modeExactly,
+            specSize = 360,
+            maxHeightPx = Int.MAX_VALUE,
+            modeExactly = modeExactly,
+            modeAtMost = modeAtMost
+        )
+        assertEquals(modeExactly, mode)
+        assertEquals(360, size)
+    }
+
+    @Test
+    fun resolveConstrainedHeight_clampsFiniteMaxHeightForAllModes() {
+        val modeExactly = 1 shl 30
+        val modeAtMost = Int.MIN_VALUE
+        val modeUnspecified = 0
+
+        assertEquals(
+            modeAtMost to 504,
+            OverlayPositionCalculator.resolveConstrainedHeight(
+                modeAtMost, 2000, 504, modeExactly, modeAtMost
+            )
+        )
+        assertEquals(
+            modeAtMost to 300,
+            OverlayPositionCalculator.resolveConstrainedHeight(
+                modeAtMost, 300, 504, modeExactly, modeAtMost
+            )
+        )
+        assertEquals(
+            modeExactly to 504,
+            OverlayPositionCalculator.resolveConstrainedHeight(
+                modeExactly, 800, 504, modeExactly, modeAtMost
+            )
+        )
+        assertEquals(
+            modeAtMost to 504,
+            OverlayPositionCalculator.resolveConstrainedHeight(
+                modeUnspecified, 0, 504, modeExactly, modeAtMost
+            )
+        )
+    }
 }

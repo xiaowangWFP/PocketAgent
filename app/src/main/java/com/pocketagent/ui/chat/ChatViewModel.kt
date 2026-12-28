@@ -29,6 +29,7 @@ import com.pocketagent.data.prefs.AppSettingsPrefs
 import com.pocketagent.data.prefs.AppSettingsSnapshot
 import com.pocketagent.di.AppContainer
 import com.pocketagent.service.AgentForegroundService
+import com.pocketagent.service.OverlayChatEntry
 import com.pocketagent.tools.browser.MiniBrowserEngine
 import com.pocketagent.tools.browser.MiniBrowserState
 import com.pocketagent.tools.phoneuse.AgentAccessibilityService
@@ -40,6 +41,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -147,6 +151,25 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                     }
                 }
             }
+        }
+        viewModelScope.launch {
+            combine(
+                uiState.map { st ->
+                    st.currentSessionId to st.messages
+                        .filterNot { it.isStreaming }
+                        .filter { it.role == "user" || it.role == "assistant" }
+                        .map { OverlayChatEntry(it.role, it.content) }
+                }.distinctUntilChanged(),
+                container.database.chatDao().observeSessions()
+            ) { (sid, entries), sessionList ->
+                val title = sessionList.firstOrNull { it.id == sid }?.title
+                    ?: entries.firstOrNull { it.role == "user" }?.content?.take(20)
+                title to entries
+            }
+                .distinctUntilChanged()
+                .collect { (title, entries) ->
+                    container.floatingOverlayManager.syncConversationSnapshot(title, entries)
+                }
         }
     }
 
@@ -430,6 +453,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
             val reasoningBuf = StringBuilder()
             val toolSteps = mutableListOf<ToolStepRecord>()
             val traceBuilder = ThinkingTraceBuilder()
+            val runStartedAtMs = System.currentTimeMillis()
             val uiMeta = linkedMapOf<String, String>()
             var wasCancelled = false
             var startedService = false
@@ -495,7 +519,8 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                 enabledSkills = container.pluginManager.enabledSkills(),
                 userQueryHint = text,
                 executionMode = ExecutionMode.fromKey(settingsSnap.executionMode),
-                sandboxPath = container.pathValidator.sandboxRootCanonical
+                sandboxPath = container.pathValidator.sandboxRootCanonical,
+                shizukuActive = container.shizukuManager.isActiveAndReady()
             )
             val (effectiveProfile, routingNotice) = withContext(Dispatchers.IO) {
                 container.modelRouter.resolveProfileForPrompt(text, profile)
@@ -657,6 +682,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                         }
                         is AgentEvent.AssistantTextDelta -> {
                             textBuf.append(event.text)
+                            traceBuilder.finishActiveThought()
                             _uiState.value = _uiState.value.copy(activeToolHint = null)
                             if (useOverlay) {
                                 container.floatingOverlayManager.updateOutput(textBuf.toString())
@@ -735,12 +761,14 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                                 lastDelta.role == "assistant" &&
                                 lastDelta.toolCalls.isNullOrEmpty()
                             val persistedContent = if (lastIsFinalAssistant) lastDelta!!.content else finalText
+                            traceBuilder.finishActiveThought()
                             val finalTrace = traceBuilder.snapshot()
-                            val baseMeta = if (finalText != persistedContent && finalText.isNotBlank()) {
+                            val workDurationMs = (System.currentTimeMillis() - runStartedAtMs).coerceAtLeast(0L)
+                            val baseMeta = (if (finalText != persistedContent && finalText.isNotBlank()) {
                                 event.uiMetadata + ("displayContent" to finalText)
                             } else {
                                 event.uiMetadata
-                            }
+                            }) + ("workDurationMs" to workDurationMs.toString())
                             val persistedMeta = if (finalTrace.isNotEmpty()) {
                                 baseMeta + ("thinkingTraceJson" to encodeThinkingTrace(finalTrace))
                             } else {
@@ -798,9 +826,11 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                                 container.floatingOverlayManager.updateOutput(errContent)
                                 overlayFinishStatus = "运行异常"
                             }
-                            val finalTrace = traceBuilder.snapshot()
+                            val finalTrace = traceBuilder.finalizeInterrupted("执行中断")
+                            val workDurationMs = (System.currentTimeMillis() - runStartedAtMs).coerceAtLeast(0L)
                             val errorMeta = uiMeta.toMutableMap().apply {
                                 put("isError", "true")
+                                put("workDurationMs", workDurationMs.toString())
                                 if (finalTrace.isNotEmpty()) {
                                     put("thinkingTraceJson", encodeThinkingTrace(finalTrace))
                                 }
@@ -834,9 +864,11 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
             } catch (e: CancellationException) {
                 wasCancelled = true
                 val sid = sessionId
-                val finalTrace = traceBuilder.snapshot()
+                val finalTrace = traceBuilder.finalizeInterrupted("已手动停止")
+                val workDurationMs = (System.currentTimeMillis() - runStartedAtMs).coerceAtLeast(0L)
                 if (sid != null && (textBuf.isNotEmpty() || reasoningBuf.isNotEmpty() || toolSteps.isNotEmpty())) {
                     val cancelMeta = uiMeta.toMutableMap().apply {
+                        put("workDurationMs", workDurationMs.toString())
                         if (finalTrace.isNotEmpty()) {
                             put("thinkingTraceJson", encodeThinkingTrace(finalTrace))
                         }
@@ -866,9 +898,11 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                 } else {
                     "${textBuf}\n\n⚠️ 运行异常：$message"
                 }
-                val finalTrace = traceBuilder.snapshot()
+                val finalTrace = traceBuilder.finalizeInterrupted("执行中断")
+                val workDurationMs = (System.currentTimeMillis() - runStartedAtMs).coerceAtLeast(0L)
                 val errorMeta = uiMeta.toMutableMap().apply {
                     put("isError", "true")
+                    put("workDurationMs", workDurationMs.toString())
                     if (finalTrace.isNotEmpty()) {
                         put("thinkingTraceJson", encodeThinkingTrace(finalTrace))
                     }
@@ -925,6 +959,10 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                             if (msg.isStreaming) {
                                 msg.copy(
                                     content = msg.content.ifBlank { "（运行已中断，可点击重试）" },
+                                    thinkingTrace = finalizeInterruptedTrace(
+                                        msg.thinkingTrace,
+                                        if (wasCancelled) "已手动停止" else "执行中断"
+                                    ),
                                     isStreaming = false
                                 )
                             } else {
@@ -966,7 +1004,11 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
             val updated = _uiState.value.messages.map { msg ->
                 if (msg.isStreaming) {
                     val text = msg.content.ifBlank { "（已手动停止）" }
-                    msg.copy(content = text, isStreaming = false)
+                    msg.copy(
+                        content = text,
+                        thinkingTrace = finalizeInterruptedTrace(msg.thinkingTrace, "已手动停止"),
+                        isStreaming = false
+                    )
                 } else msg
             }
             _uiState.value = _uiState.value.copy(isRunning = false, activeToolHint = null, messages = updated)
@@ -1112,24 +1154,21 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
 
     private fun friendlyToolHint(toolName: String): String = when (toolName) {
         "web_browser" -> "正在用浏览器查资料…"
+        "android_intent" -> "正在调用系统与应用接口…"
+        "content_provider" -> "正在查询系统数据…"
         "device_control" -> "正在调节手机系统…"
-        "app_manager" -> "正在调度手机应用…"
-        "media_store" -> "正在检索相册与媒体…"
         "local_shell" -> "正在运行终端命令…"
         "list_directory", "search_files", "read_file_content" -> "正在翻看本地文件…"
         "file_organize", "edit_text_file", "export_document" -> "正在整理编辑文档…"
         "phone_get_screen" -> "正在观察当前屏幕…"
         "phone_action" -> "正在操作当前界面…"
         "ocr_image" -> "正在识别图片文字…"
-        "system_calendar_alarm" -> "正在处理日历与闹钟…"
-        "search_contacts" -> "正在查找联系人…"
         "read_notifications" -> "正在查看通知摘要…"
         "scheduled_task" -> "正在设置定时任务…"
         "transcribe_audio" -> "正在转写音频内容…"
         "calculate_data" -> "正在精确计算数据…"
         "save_memory" -> "正在整理长期记忆…"
         "manage_plan" -> "正在更新任务清单…"
-        "system_action" -> "正在执行系统快捷操作…"
         "app_control" -> "正在调整应用配置…"
         else -> "正在执行 $toolName…"
     }

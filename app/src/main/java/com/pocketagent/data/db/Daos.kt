@@ -93,6 +93,9 @@ interface FileIndexDao {
     @Query("SELECT COUNT(*) FROM file_index_meta")
     suspend fun count(): Int
 
+    @Query("DELETE FROM file_index_meta WHERE path = :path")
+    suspend fun deleteByPath(path: String)
+
     @Query("DELETE FROM file_index_meta")
     suspend fun clearAll()
 

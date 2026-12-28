@@ -6,15 +6,19 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.util.Base64
+import android.util.Log
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import androidx.annotation.RequiresApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -297,42 +301,26 @@ class AgentAccessibilityService : AccessibilityService() {
 
     fun performGlobal(globalAction: Int): Boolean = performGlobalAction(globalAction)
 
-    suspend fun takeScreenshotBase64Jpeg(maxLongEdge: Int = 1080, quality: Int = 75): Result<String> {
+    private class ScreenshotCaptureException(
+        val errorCode: Int,
+        message: String
+    ) : IllegalStateException(message)
+
+    suspend fun takeScreenshotBase64Jpeg(
+        maxLongEdge: Int = 1080,
+        quality: Int = 75,
+        preferredPackage: String? = null
+    ): Result<String> {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             return Result.failure(UnsupportedOperationException("无障碍截屏仅支持 Android 11+"))
         }
-        val rawBitmap = suspendCancellableCoroutine<Result<Bitmap>> { cont ->
-            takeScreenshot(
-                Display.DEFAULT_DISPLAY,
-                mainExecutor,
-                object : TakeScreenshotCallback {
-                    override fun onSuccess(screenshot: ScreenshotResult) {
-                        val buffer = screenshot.hardwareBuffer
-                        val colorSpace = screenshot.colorSpace
-                        val softCopy = runCatching {
-                            val hw = Bitmap.wrapHardwareBuffer(buffer, colorSpace)
-                                ?: error("无法封装截屏硬件缓冲区")
-                            hw.copy(Bitmap.Config.ARGB_8888, false)
-                                ?.also { hw.recycle() }
-                                ?: error("无法复制截屏位图")
-                        }
-                        buffer.close()
-                        if (cont.isActive) cont.resume(softCopy)
-                    }
-
-                    override fun onFailure(errorCode: Int) {
-                        if (cont.isActive) {
-                            val msg = when (errorCode) {
-                                6 -> "当前界面开启了防截屏安全保护（FLAG_SECURE），已禁止截屏"
-                                3 -> "截屏过于频繁，请稍后重试（code=3）"
-                                else -> "无障碍截屏失败（code=$errorCode）"
-                            }
-                            cont.resume(Result.failure(IllegalStateException(msg)))
-                        }
-                    }
-                }
-            )
-        }.getOrElse { return Result.failure(it) }
+        val rawBitmap = (
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                captureTargetWindowsApi34(preferredPackage)
+            } else {
+                null
+            } ?: captureDisplayBitmapWithRetry()
+        ).getOrElse { return Result.failure(it) }
 
         return withContext(Dispatchers.Default) {
             try {
@@ -362,6 +350,208 @@ class AgentAccessibilityService : AccessibilityService() {
                 Result.failure(e)
             }
         }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private suspend fun captureTargetWindowsApi34(preferredPackage: String?): Result<Bitmap>? {
+        val windowList = runCatching { windows }.getOrNull().orEmpty()
+        val candidates = windowList
+            .filter { it.displayId == Display.DEFAULT_DISPLAY }
+            .map { win ->
+                val rect = Rect()
+                win.getBoundsInScreen(rect)
+                val pkg = runCatching {
+                    win.root?.packageName?.toString()?.takeIf { it.isNotBlank() }
+                }.getOrNull()
+                ScreenWindowCandidate(
+                    windowId = win.id,
+                    isApplicationWindow = win.type == AccessibilityWindowInfo.TYPE_APPLICATION,
+                    packageName = pkg,
+                    isActive = win.isActive,
+                    isFocused = win.isFocused,
+                    layer = win.layer,
+                    bounds = UiBounds(rect.left, rect.top, rect.right, rect.bottom)
+                )
+            }
+
+        val targets = WindowCaptureSelector.selectTargets(
+            windows = candidates,
+            selfPackageName = packageName,
+            preferredPackage = preferredPackage
+        )
+        if (targets.isEmpty()) return null
+
+        if (targets.size == 1) {
+            val target = targets[0]
+            val res = captureWindowBitmapWithRetry(target.windowId, mutable = false)
+            Log.d(
+                TAG,
+                "takeScreenshotOfWindow id=${target.windowId} pkg=${target.packageName} bounds=${target.bounds} ok=${res.isSuccess}"
+            )
+            if (res.isSuccess) return res
+            val err = res.exceptionOrNull()
+            if (err is ScreenshotCaptureException && err.errorCode == ERROR_TAKE_SCREENSHOT_SECURE_WINDOW) {
+                return res
+            }
+            Log.w(TAG, "takeScreenshotOfWindow failed (id=${target.windowId}), falling back to display screenshot: ${err?.message}")
+            return null
+        }
+
+        val base = targets[0]
+        val top = targets[1]
+        val baseRes = captureWindowBitmapWithRetry(base.windowId, mutable = true)
+        if (baseRes.isFailure) {
+            val baseErr = baseRes.exceptionOrNull()
+            if (baseErr is ScreenshotCaptureException && baseErr.errorCode == ERROR_TAKE_SCREENSHOT_SECURE_WINDOW) {
+                return baseRes
+            }
+            Log.w(TAG, "base takeScreenshotOfWindow failed (id=${base.windowId}), trying top window (id=${top.windowId}): ${baseErr?.message}")
+            val topOnlyRes = captureWindowBitmapWithRetry(top.windowId, mutable = false)
+            if (topOnlyRes.isSuccess) return topOnlyRes
+            val topOnlyErr = topOnlyRes.exceptionOrNull()
+            if (topOnlyErr is ScreenshotCaptureException && topOnlyErr.errorCode == ERROR_TAKE_SCREENSHOT_SECURE_WINDOW) {
+                return topOnlyRes
+            }
+            Log.w(TAG, "top takeScreenshotOfWindow fallback also failed (id=${top.windowId}), falling back to display screenshot: ${topOnlyErr?.message}")
+            return null
+        }
+
+        val baseBmp = baseRes.getOrThrow()
+        delay(WINDOW_SCREENSHOT_INTERVAL_MS)
+        val topRes = captureWindowBitmapWithRetry(top.windowId, mutable = false)
+        if (topRes.isFailure) {
+            val topErr = topRes.exceptionOrNull()
+            if (topErr is ScreenshotCaptureException && topErr.errorCode == ERROR_TAKE_SCREENSHOT_SECURE_WINDOW) {
+                baseBmp.recycle()
+                return Result.failure(topErr)
+            }
+            Log.w(TAG, "top takeScreenshotOfWindow failed (id=${top.windowId}), returning base window (id=${base.windowId}): ${topErr?.message}")
+            return Result.success(baseBmp)
+        }
+
+        val topBmp = topRes.getOrThrow()
+        try {
+            val scaleX = baseBmp.width.toFloat() / base.bounds.width.coerceAtLeast(1)
+            val scaleY = baseBmp.height.toFloat() / base.bounds.height.coerceAtLeast(1)
+            val dstLeft = ((top.bounds.left - base.bounds.left) * scaleX).toInt().coerceIn(0, baseBmp.width)
+            val dstTop = ((top.bounds.top - base.bounds.top) * scaleY).toInt().coerceIn(0, baseBmp.height)
+            val dstRight = ((top.bounds.right - base.bounds.left) * scaleX).toInt().coerceIn(dstLeft, baseBmp.width)
+            val dstBottom = ((top.bounds.bottom - base.bounds.top) * scaleY).toInt().coerceIn(dstTop, baseBmp.height)
+            if (dstRight > dstLeft && dstBottom > dstTop) {
+                Canvas(baseBmp).drawBitmap(
+                    topBmp,
+                    null,
+                    Rect(dstLeft, dstTop, dstRight, dstBottom),
+                    Paint(Paint.FILTER_BITMAP_FLAG)
+                )
+            }
+            Log.d(
+                TAG,
+                "takeScreenshotOfWindow composited base=${base.windowId}(${base.bounds}) + top=${top.windowId}(${top.bounds}) pkg=${base.packageName}"
+            )
+        } finally {
+            topBmp.recycle()
+        }
+        return Result.success(baseBmp)
+    }
+
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private suspend fun captureWindowBitmapWithRetry(windowId: Int, mutable: Boolean): Result<Bitmap> {
+        val first = captureWindowBitmapOnce(windowId, mutable)
+        val err = first.exceptionOrNull()
+        if (first.isFailure && err is ScreenshotCaptureException && err.errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
+            delay(WINDOW_SCREENSHOT_INTERVAL_MS)
+            return captureWindowBitmapOnce(windowId, mutable)
+        }
+        return first
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private suspend fun captureDisplayBitmapWithRetry(): Result<Bitmap> {
+        val first = captureDisplayBitmapOnce()
+        val err = first.exceptionOrNull()
+        if (first.isFailure && err is ScreenshotCaptureException && err.errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
+            delay(WINDOW_SCREENSHOT_INTERVAL_MS)
+            return captureDisplayBitmapOnce()
+        }
+        return first
+    }
+
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private suspend fun captureWindowBitmapOnce(windowId: Int, mutable: Boolean): Result<Bitmap> =
+        suspendCancellableCoroutine { cont ->
+            takeScreenshotOfWindow(
+                windowId,
+                mainExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        val softCopy = extractSoftwareBitmap(screenshot, mutable)
+                        if (cont.isActive) cont.resume(softCopy)
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        if (cont.isActive) {
+                            cont.resume(
+                                Result.failure(
+                                    ScreenshotCaptureException(errorCode, formatScreenshotError(errorCode))
+                                )
+                            )
+                        }
+                    }
+                }
+            )
+        }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private suspend fun captureDisplayBitmapOnce(): Result<Bitmap> =
+        suspendCancellableCoroutine { cont ->
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                mainExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        val softCopy = extractSoftwareBitmap(screenshot, mutable = false)
+                        if (cont.isActive) cont.resume(softCopy)
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        if (cont.isActive) {
+                            cont.resume(
+                                Result.failure(
+                                    ScreenshotCaptureException(errorCode, formatScreenshotError(errorCode))
+                                )
+                            )
+                        }
+                    }
+                }
+            )
+        }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private fun extractSoftwareBitmap(screenshot: ScreenshotResult, mutable: Boolean): Result<Bitmap> {
+        val buffer = screenshot.hardwareBuffer
+        val colorSpace = screenshot.colorSpace
+        return try {
+            runCatching {
+                val hw = Bitmap.wrapHardwareBuffer(buffer, colorSpace)
+                    ?: error("无法封装截屏硬件缓冲区")
+                try {
+                    hw.copy(Bitmap.Config.ARGB_8888, mutable)
+                        ?: error("无法复制截屏位图")
+                } finally {
+                    hw.recycle()
+                }
+            }
+        } finally {
+            buffer.close()
+        }
+    }
+
+    private fun formatScreenshotError(errorCode: Int): String = when (errorCode) {
+        6 -> "当前界面开启了防截屏安全保护（FLAG_SECURE），已禁止截屏"
+        3 -> "截屏过于频繁，请稍后重试（code=3）"
+        5 -> "目标窗口无效或已关闭（code=5）"
+        else -> "无障碍截屏失败（code=$errorCode）"
     }
 
     private suspend fun dispatchGestureAsync(gesture: GestureDescription): Boolean =
@@ -406,7 +596,9 @@ class AgentAccessibilityService : AccessibilityService() {
     }
 
     companion object {
+        private const val TAG = "PocketAgent"
         private const val MAX_TREE_DEPTH = 32
+        private const val WINDOW_SCREENSHOT_INTERVAL_MS = 380L
 
         private val _serviceState = MutableStateFlow(false)
         val serviceState: StateFlow<Boolean> = _serviceState.asStateFlow()

@@ -3,6 +3,7 @@ package com.pocketagent.core.agent
 import com.pocketagent.core.llm.AgentMessage
 import com.pocketagent.core.llm.LlmProvider
 import com.pocketagent.core.llm.LlmStreamEvent
+import com.pocketagent.core.llm.ProviderType
 import com.pocketagent.core.llm.ToolCallRequest
 import com.pocketagent.core.llm.ToolStepRecord
 import com.pocketagent.tools.AgentTool
@@ -209,6 +210,14 @@ class AgentRuntime(
         var totalCacheMissTokens = 0
 
         for (step in 1..effectiveMaxSteps) {
+            val pruned = contextTrimmer.pruneOldToolAttachmentImages(
+                messages = workingMessages,
+                maxKeptImageMessages = 3
+            )
+            if (pruned !== workingMessages) {
+                workingMessages.clear()
+                workingMessages.addAll(pruned)
+            }
             val folded = contextTrimmer.foldHistoricalScreenSnapshots(
                 messages = workingMessages,
                 startIndex = deltaStartIndex,
@@ -218,7 +227,7 @@ class AgentRuntime(
                 workingMessages.clear()
                 workingMessages.addAll(folded)
             }
-            val trimmed = contextTrimmer.trim(
+            var trimmed = contextTrimmer.trim(
                 messages = workingMessages,
                 maxContextTokens = effectiveContextTokens,
                 immutablePrefixCount = workingMessages.size
@@ -229,6 +238,7 @@ class AgentRuntime(
             var streamError: LlmStreamEvent.Error? = null
 
             var attempt = 0
+            var strippedToolImages = false
             while (true) {
                 streamError = null
                 provider.streamChat(trimmed, toolDefs, effectiveReasoningEffort).collect { event ->
@@ -272,6 +282,31 @@ class AgentRuntime(
                 }
 
                 val err = streamError
+                val canStripToolImages = err != null &&
+                    !strippedToolImages &&
+                    (err.code == "HTTP_400" || err.code == "HTTP_422") &&
+                    stepText.isEmpty() &&
+                    stepReasoning.isEmpty() &&
+                    pendingCalls.isEmpty() &&
+                    workingMessages.any { it.isToolAttachment && !it.imageBase64List.isNullOrEmpty() }
+                if (canStripToolImages) {
+                    strippedToolImages = true
+                    for (i in workingMessages.indices) {
+                        val m = workingMessages[i]
+                        if (m.isToolAttachment && !m.imageBase64List.isNullOrEmpty()) {
+                            workingMessages[i] = m.copy(
+                                content = "[当前模型或中转暂不支持直接接收工具图片，已自动降级为纯文本模式；如需视觉转述可传入 visionQuery]",
+                                imageBase64List = null
+                            )
+                        }
+                    }
+                    trimmed = contextTrimmer.trim(
+                        messages = workingMessages,
+                        maxContextTokens = effectiveContextTokens,
+                        immutablePrefixCount = workingMessages.size
+                    )
+                    continue
+                }
                 val canRetry = err != null &&
                     err.retryable &&
                     attempt < config.maxTransientRetries &&
@@ -317,7 +352,10 @@ class AgentRuntime(
                         reasoningText = totalReasoning.toString(),
                         toolSteps = toolSteps.toList(),
                         uiMetadata = aggregatedUiMeta.toMap(),
-                        conversationDelta = workingMessages.subList(deltaStartIndex, workingMessages.size).toList()
+                        conversationDelta = workingMessages
+                            .subList(deltaStartIndex, workingMessages.size)
+                            .filterNot { it.isToolAttachment }
+                            .toList()
                     )
                 )
                 return@flow
@@ -371,7 +409,7 @@ class AgentRuntime(
                                 privacyCheck(paths)
                             } else null
                             val stepResult = if (privacyError != null) {
-                                Pair(false, privacyError) to emptyMap<String, String>()
+                                StepExecutionOutcome(false, privacyError)
                             } else {
                                 try {
                                     val result = withTimeout(config.toolTimeoutMs) {
@@ -380,22 +418,32 @@ class AgentRuntime(
                                         }
                                     }
                                     val truncated = truncateOutput(result.content, config.maxToolOutputChars)
-                                    Pair(result.success, truncated) to result.uiMetadata
+                                    StepExecutionOutcome(
+                                        success = result.success,
+                                        output = truncated,
+                                        uiMetadata = result.uiMetadata,
+                                        attachedImagesBase64 = result.attachedImagesBase64
+                                    )
                                 } catch (e: TimeoutCancellationException) {
-                                    Pair(false, "工具 ${safeTool.name} 执行超时（>${config.toolTimeoutMs / 1000}s）") to emptyMap()
+                                    StepExecutionOutcome(false, "工具 ${safeTool.name} 执行超时（>${config.toolTimeoutMs / 1000}s）")
                                 } catch (e: Exception) {
-                                    Pair(false, "工具 ${safeTool.name} 执行异常：${e.message ?: e::class.simpleName}") to emptyMap()
+                                    StepExecutionOutcome(false, "工具 ${safeTool.name} 执行异常：${e.message ?: e::class.simpleName}")
                                 }
                             }
                             Triple(call, System.currentTimeMillis() - startedAt, stepResult)
                         }
                     }.awaitAll()
                 }
+                val stepAttachedImages = mutableListOf<String>()
                 for ((idx, item) in batchResults.withIndex()) {
-                    val (call, durationMs, stepResult) = item
-                    val (ok, output) = stepResult.first
-                    val uiMeta = stepResult.second
+                    val (call, durationMs, outcome) = item
+                    val ok = outcome.success
+                    val output = outcome.output
+                    val uiMeta = outcome.uiMetadata
                     aggregatedUiMeta.putAll(uiMeta)
+                    if (outcome.attachedImagesBase64.isNotEmpty()) {
+                        stepAttachedImages.addAll(outcome.attachedImagesBase64)
+                    }
                     if (PrivacyShield.isUntrustedSourceTool(call.name) && ok) {
                         turnGrant = turnGrant.copy(taintedByUntrustedSource = true)
                         onTurnGrantChanged?.invoke(turnGrant)
@@ -429,7 +477,16 @@ class AgentRuntime(
                         toolName = call.name
                     )
                 }
+                if (stepAttachedImages.isNotEmpty() && provider.profile.type == ProviderType.OPENAI_COMPATIBLE) {
+                    workingMessages += AgentMessage(
+                        role = "user",
+                        content = "[工具附带画面（仅供当前轮次视觉查看，非用户新提问）]",
+                        imageBase64List = stepAttachedImages.take(4),
+                        isToolAttachment = true
+                    )
+                }
             } else {
+                val stepAttachedImages = mutableListOf<String>()
                 for ((idx, parsedItem) in parsedCalls.withIndex()) {
                     val (call, parsedArgs, tool) = parsedItem
                     val breakMsg = circuitBreaker.checkBeforeCall(call.name, canonicalizeJson(parsedArgs))
@@ -441,8 +498,8 @@ class AgentRuntime(
                     emit(AgentEvent.ToolStarted(call.id, call.name, call.argumentsJson))
                     val startedAt = System.currentTimeMillis()
 
-                    val stepResult = if (tool == null) {
-                        Pair(false, "未知工具：${call.name}") to emptyMap<String, String>()
+                    val outcome = if (tool == null) {
+                        StepExecutionOutcome(false, "未知工具：${call.name}")
                     } else {
                         val paths = tool.extractPaths(parsedArgs)
                         val shieldError = if (mode != null || privDirs.isNotEmpty()) {
@@ -452,7 +509,7 @@ class AgentRuntime(
                             privacyCheck(paths)
                         } else null
                         if (privacyError != null) {
-                            Pair(false, privacyError) to emptyMap()
+                            StepExecutionOutcome(false, privacyError)
                         } else {
                             val decision = if (mode != null) {
                                 safetyGuard.checkAndAwaitApproval(
@@ -472,10 +529,10 @@ class AgentRuntime(
                             }
                             when (decision) {
                                 is ApprovalDecision.Rejected -> {
-                                    Pair(
+                                    StepExecutionOutcome(
                                         false,
                                         "用户拒绝了本次操作（${decision.reason}）。请询问用户意愿或调整方案。"
-                                    ) to emptyMap()
+                                    )
                                 }
                                 is ApprovalDecision.Approved -> {
                                     try {
@@ -485,11 +542,16 @@ class AgentRuntime(
                                             }
                                         }
                                         val truncated = truncateOutput(result.content, config.maxToolOutputChars)
-                                        Pair(result.success, truncated) to result.uiMetadata
+                                        StepExecutionOutcome(
+                                            success = result.success,
+                                            output = truncated,
+                                            uiMetadata = result.uiMetadata,
+                                            attachedImagesBase64 = result.attachedImagesBase64
+                                        )
                                     } catch (e: TimeoutCancellationException) {
-                                        Pair(false, "工具 ${tool.name} 执行超时（>${config.toolTimeoutMs / 1000}s）") to emptyMap()
+                                        StepExecutionOutcome(false, "工具 ${tool.name} 执行超时（>${config.toolTimeoutMs / 1000}s）")
                                     } catch (e: Exception) {
-                                        Pair(false, "工具 ${tool.name} 执行异常：${e.message ?: e::class.simpleName}") to emptyMap()
+                                        StepExecutionOutcome(false, "工具 ${tool.name} 执行异常：${e.message ?: e::class.simpleName}")
                                     }
                                 }
                             }
@@ -497,9 +559,13 @@ class AgentRuntime(
                     }
 
                     val durationMs = System.currentTimeMillis() - startedAt
-                    val (ok, output) = stepResult.first
-                    val uiMeta = stepResult.second
+                    val ok = outcome.success
+                    val output = outcome.output
+                    val uiMeta = outcome.uiMetadata
                     aggregatedUiMeta.putAll(uiMeta)
+                    if (outcome.attachedImagesBase64.isNotEmpty()) {
+                        stepAttachedImages.addAll(outcome.attachedImagesBase64)
+                    }
                     if (PrivacyShield.isUntrustedSourceTool(call.name) && ok) {
                         turnGrant = turnGrant.copy(taintedByUntrustedSource = true)
                         onTurnGrantChanged?.invoke(turnGrant)
@@ -536,6 +602,14 @@ class AgentRuntime(
                     )
                     workingMessages += toolMsg
                 }
+                if (stepAttachedImages.isNotEmpty() && provider.profile.type == ProviderType.OPENAI_COMPATIBLE) {
+                    workingMessages += AgentMessage(
+                        role = "user",
+                        content = "[工具附带画面（仅供当前轮次视觉查看，非用户新提问）]",
+                        imageBase64List = stepAttachedImages.take(4),
+                        isToolAttachment = true
+                    )
+                }
             }
         }
 
@@ -549,6 +623,13 @@ class AgentRuntime(
             onTurnGrantChanged?.invoke(TurnPrivacyGrant())
         }
     }
+
+    private data class StepExecutionOutcome(
+        val success: Boolean,
+        val output: String,
+        val uiMetadata: Map<String, String> = emptyMap(),
+        val attachedImagesBase64: List<String> = emptyList()
+    )
 
     private fun parseArguments(raw: String): JsonObject {
         val trimmed = raw.trim()

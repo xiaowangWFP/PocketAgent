@@ -33,7 +33,8 @@ data class AppSettingsSnapshot(
     val contextLimitTokens: Int = AppSettingsPrefs.CONTEXT_LIMIT_AUTO,
     val autoCompactThresholdPct: Int = AppSettingsPrefs.AUTO_COMPACT_MANUAL,
     val executionMode: String = ExecutionMode.AUTO_DECIDE.key,
-    val persistentFloatingIcon: Boolean = false
+    val persistentFloatingIcon: Boolean = false,
+    val shizukuEnabled: Boolean = false
 )
 
 class AppSettingsPrefs(private val context: Context) {
@@ -53,6 +54,7 @@ class AppSettingsPrefs(private val context: Context) {
     private val keyAutoCompactThresholdPct = intPreferencesKey("auto_compact_threshold_pct")
     private val keyExecutionMode = stringPreferencesKey("execution_mode")
     private val keyPersistentFloatingIcon = booleanPreferencesKey("persistent_floating_icon")
+    private val keyShizukuEnabled = booleanPreferencesKey("shizuku_enabled")
 
     val settingsFlow: Flow<AppSettingsSnapshot> = context.appSettingsDataStore.data.map { prefs ->
         AppSettingsSnapshot(
@@ -73,7 +75,8 @@ class AppSettingsPrefs(private val context: Context) {
                 prefs[keyAutoCompactThresholdPct] ?: AUTO_COMPACT_MANUAL
             ),
             executionMode = ExecutionMode.fromKey(prefs[keyExecutionMode]).key,
-            persistentFloatingIcon = prefs[keyPersistentFloatingIcon] ?: false
+            persistentFloatingIcon = prefs[keyPersistentFloatingIcon] ?: false,
+            shizukuEnabled = prefs[keyShizukuEnabled] ?: false
         )
     }
 
@@ -178,6 +181,10 @@ class AppSettingsPrefs(private val context: Context) {
 
     suspend fun setPersistentFloatingIcon(enabled: Boolean) {
         context.appSettingsDataStore.edit { it[keyPersistentFloatingIcon] = enabled }
+    }
+
+    suspend fun setShizukuEnabled(enabled: Boolean) {
+        context.appSettingsDataStore.edit { it[keyShizukuEnabled] = enabled }
     }
 
     private fun normalizeThemeMode(raw: String?): String = when (raw?.trim()?.lowercase()) {

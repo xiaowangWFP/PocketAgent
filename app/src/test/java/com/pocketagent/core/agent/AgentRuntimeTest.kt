@@ -611,4 +611,113 @@ class AgentRuntimeTest {
         assertTrue(okEvents.none { it is AgentEvent.RunError })
         assertEquals("done", okEvents.filterIsInstance<AgentEvent.RunCompleted>().single().finalText)
     }
+
+    @Test
+    fun toolAttachedImages_deliveredToLlmButExcludedFromPersistedDelta() = runTest {
+        val seenMessagesPerTurn = mutableListOf<List<AgentMessage>>()
+        val provider = object : LlmProvider {
+            private var callCount = 0
+            override val profile = ModelProfile(
+                id = "vision",
+                name = "Vision",
+                type = ProviderType.OPENAI_COMPATIBLE,
+                baseUrl = "http://localhost",
+                modelId = "vision-1",
+                capabilities = ModelCapabilities(supportsToolCalling = true, supportsVision = true, maxContextTokens = 64_000)
+            )
+            override fun streamChat(
+                messages: List<AgentMessage>,
+                tools: List<ToolDefinition>,
+                reasoningEffort: String?
+            ): Flow<LlmStreamEvent> = flow {
+                seenMessagesPerTurn += messages.toList()
+                if (callCount++ == 0) {
+                    emit(LlmStreamEvent.ToolCallCompleted(listOf(ToolCallRequest("img1", "snap", "{}"))))
+                    emit(LlmStreamEvent.Done)
+                } else {
+                    emit(LlmStreamEvent.TextDelta("已直接看到画面"))
+                    emit(LlmStreamEvent.Done)
+                }
+            }
+            override suspend fun testConnection() = ConnectionTestResult(true, 1L, "ok")
+        }
+        val snapTool = DummyTool("snap", RiskLevel.READ_ONLY) { _, _ ->
+            ToolResult(
+                success = true,
+                content = "[已附带画面]",
+                attachedImagesBase64 = listOf("BASE64_FRAME_1")
+            )
+        }
+        val runtime = AgentRuntime(ToolRegistry(listOf(snapTool)), SafetyGuard())
+        val completed = runtime.run(provider, "sys", emptyList(), "看屏幕")
+            .toList()
+            .filterIsInstance<AgentEvent.RunCompleted>()
+            .single()
+
+        assertEquals(2, seenMessagesPerTurn.size)
+        val secondTurnMsgs = seenMessagesPerTurn[1]
+        val toolMsgIdx = secondTurnMsgs.indexOfFirst { it.toolCallId == "img1" }
+        val attachMsgIdx = secondTurnMsgs.indexOfFirst { it.isToolAttachment }
+        assertTrue(toolMsgIdx >= 0 && attachMsgIdx == toolMsgIdx + 1)
+        assertEquals(listOf("BASE64_FRAME_1"), secondTurnMsgs[attachMsgIdx].imageBase64List)
+
+        assertTrue(completed.conversationDelta.none { it.isToolAttachment })
+        assertEquals("已直接看到画面", completed.finalText)
+    }
+
+    @Test
+    fun toolAttachedImages_http400TriggersStripAndPlainTextRetry() = runTest {
+        val seenMessagesPerTurn = mutableListOf<List<AgentMessage>>()
+        val provider = object : LlmProvider {
+            private var callCount = 0
+            override val profile = ModelProfile(
+                id = "relay",
+                name = "Relay",
+                type = ProviderType.OPENAI_COMPATIBLE,
+                baseUrl = "http://localhost",
+                modelId = "relay-1",
+                capabilities = ModelCapabilities(supportsToolCalling = true, supportsVision = true, maxContextTokens = 64_000)
+            )
+            override fun streamChat(
+                messages: List<AgentMessage>,
+                tools: List<ToolDefinition>,
+                reasoningEffort: String?
+            ): Flow<LlmStreamEvent> = flow {
+                seenMessagesPerTurn += messages.toList()
+                when (callCount++) {
+                    0 -> {
+                        emit(LlmStreamEvent.ToolCallCompleted(listOf(ToolCallRequest("img1", "snap", "{}"))))
+                        emit(LlmStreamEvent.Done)
+                    }
+                    1 -> {
+                        emit(LlmStreamEvent.Error("HTTP_400", "image_url not supported", retryable = false))
+                    }
+                    else -> {
+                        emit(LlmStreamEvent.TextDelta("已降级纯文本继续"))
+                        emit(LlmStreamEvent.Done)
+                    }
+                }
+            }
+            override suspend fun testConnection() = ConnectionTestResult(true, 1L, "ok")
+        }
+        val snapTool = DummyTool("snap", RiskLevel.READ_ONLY) { _, _ ->
+            ToolResult(
+                success = true,
+                content = "[已附带画面]",
+                attachedImagesBase64 = listOf("BASE64_FRAME_1")
+            )
+        }
+        val runtime = AgentRuntime(ToolRegistry(listOf(snapTool)), SafetyGuard())
+        val events = runtime.run(provider, "sys", emptyList(), "看屏幕").toList()
+        assertTrue(events.none { it is AgentEvent.RunError })
+        val completed = events.filterIsInstance<AgentEvent.RunCompleted>().single()
+        assertEquals("已降级纯文本继续", completed.finalText)
+
+        assertEquals(3, seenMessagesPerTurn.size)
+        val firstAttemptAttach = seenMessagesPerTurn[1].first { it.isToolAttachment }
+        assertEquals(listOf("BASE64_FRAME_1"), firstAttemptAttach.imageBase64List)
+        val retryAttach = seenMessagesPerTurn[2].first { it.isToolAttachment }
+        assertEquals(null, retryAttach.imageBase64List)
+        assertTrue(retryAttach.content.contains("纯文本模式"))
+    }
 }

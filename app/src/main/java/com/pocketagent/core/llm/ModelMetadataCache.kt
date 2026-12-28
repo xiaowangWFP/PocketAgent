@@ -47,6 +47,7 @@ class ModelMetadataCache(
                     supportsReasoning = model.supportsReasoning ?: prev?.supportsReasoning,
                     supportedReasoningEfforts = model.supportedReasoningEfforts ?: prev?.supportedReasoningEfforts,
                     supportsVision = model.supportsVision ?: prev?.supportsVision,
+                    supportsImageGeneration = model.supportsImageGeneration ?: prev?.supportsImageGeneration,
                     supportsToolCalling = model.supportsToolCalling ?: prev?.supportsToolCalling,
                     fetchedAt = if (model.fetchedAt > 0L) model.fetchedAt else now
                 )

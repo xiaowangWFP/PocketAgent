@@ -9,10 +9,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -34,6 +32,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -419,23 +420,24 @@ fun MarkdownText(
                     }
                 }
                 is MarkdownBlock.Blockquote -> {
-                    Row(
+                    val railColor = pocketColors.border
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(IntrinsicSize.Min)
                             .clip(RoundedCornerShape(8.dp))
                             .background(codeBg.copy(alpha = 0.65f))
+                            .drawBehind {
+                                drawRect(
+                                    color = railColor,
+                                    topLeft = Offset.Zero,
+                                    size = Size(2.5.dp.toPx(), size.height)
+                                )
+                            }
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .width(2.5.dp)
-                                .fillMaxHeight()
-                                .background(pocketColors.border)
-                        )
                         Text(
                             text = buildInlineAnnotated(block.spans, codeBg, codeFg, linkColor, onOpenUrl),
                             style = bodyStyle.copy(color = pocketColors.text2),
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            modifier = Modifier.padding(start = 12.5.dp, end = 10.dp, top = 6.dp, bottom = 6.dp)
                         )
                     }
                 }

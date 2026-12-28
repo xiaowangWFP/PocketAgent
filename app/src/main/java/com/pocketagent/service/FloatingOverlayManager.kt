@@ -118,6 +118,8 @@ class FloatingOverlayManager(
     private var pendingStatusText: String = "思考中…"
     private var pendingOutputText: String = ""
     private var pendingApproval: PendingApproval? = null
+    private var syncedConversationTitle: String? = null
+    private var syncedConversationText: String = ""
 
     private var savedMascotX: Int = -1
     private var savedMascotY: Int = -1
@@ -143,6 +145,36 @@ class FloatingOverlayManager(
     fun canDrawOverlays(): Boolean =
         Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
 
+    fun syncConversationSnapshot(sessionTitle: String?, entries: List<OverlayChatEntry>) {
+        mainHandler.post {
+            syncedConversationTitle = sessionTitle?.trim()?.takeIf { it.isNotEmpty() }
+            syncedConversationText = OverlayConversationFormatter.formatTranscript(entries)
+            if (previewHideRunnable != null) return@post
+            if (!isAgentRunning) {
+                val idleStatus = OverlayConversationFormatter.formatIdleStatus(
+                    syncedConversationTitle,
+                    syncedConversationText.isNotEmpty()
+                )
+                pendingStatusText = idleStatus
+                pendingOutputText = ""
+                if (statusView != null) {
+                    applyStatusText(idleStatus)
+                }
+                if (outputScrollView != null && outputTextView != null) {
+                    applyOutputText(syncedConversationText, scrollToBottom = true)
+                }
+            } else {
+                val combined = OverlayConversationFormatter.composeLiveDisplay(
+                    syncedConversationText,
+                    pendingOutputText
+                )
+                if (outputScrollView != null && outputTextView != null) {
+                    applyOutputText(combined, scrollToBottom = true)
+                }
+            }
+        }
+    }
+
     fun setAppInForeground(inForeground: Boolean) {
         mainHandler.post {
             if (isAppInForeground == inForeground) return@post
@@ -164,7 +196,13 @@ class FloatingOverlayManager(
                 ensureMascotAttached()
                 stopBtnView?.visibility = View.VISIBLE
                 applyStatusText(pendingStatusText)
-                applyOutputText(pendingOutputText, scrollToBottom = true)
+                applyOutputText(
+                    OverlayConversationFormatter.composeLiveDisplay(
+                        syncedConversationText,
+                        pendingOutputText
+                    ),
+                    scrollToBottom = true
+                )
                 if (approval != null) {
                     applyApprovalUi(approval)
                 } else {
@@ -172,6 +210,19 @@ class FloatingOverlayManager(
                 }
                 mascotView?.setSpeaking(true)
                 expandBubble(undock = true)
+            } else if (persistentMode && canDrawOverlays() && windowManager != null) {
+                val idleStatus = OverlayConversationFormatter.formatIdleStatus(
+                    syncedConversationTitle,
+                    syncedConversationText.isNotEmpty()
+                )
+                ensureViewsCreated(
+                    initialStatus = idleStatus,
+                    headerLabel = "PocketAgent"
+                )
+                ensureMascotAttached()
+                stopBtnView?.visibility = View.GONE
+                applyStatusText(idleStatus)
+                applyOutputText(syncedConversationText, scrollToBottom = true)
             }
         }
     }
@@ -209,7 +260,7 @@ class FloatingOverlayManager(
                 mascotView?.setApprovalAlert(false)
                 applyStatusText(initialStatus)
                 stopBtnView?.visibility = View.VISIBLE
-                applyOutputText("", scrollToBottom = false)
+                applyOutputText(syncedConversationText, scrollToBottom = true)
                 mascotView?.setSpeaking(false)
                 return@post
             }
@@ -219,7 +270,7 @@ class FloatingOverlayManager(
             clearApprovalUi()
             applyStatusText(initialStatus)
             stopBtnView?.visibility = View.VISIBLE
-            applyOutputText("", scrollToBottom = false)
+            applyOutputText(syncedConversationText, scrollToBottom = true)
             mascotView?.setSpeaking(true)
             expandBubble(undock = true)
         }
@@ -228,7 +279,10 @@ class FloatingOverlayManager(
     fun updateOutput(text: String) {
         mainHandler.post {
             pendingOutputText = text
-            applyOutputText(text, scrollToBottom = true)
+            applyOutputText(
+                OverlayConversationFormatter.composeLiveDisplay(syncedConversationText, text),
+                scrollToBottom = true
+            )
         }
     }
 
@@ -313,6 +367,9 @@ class FloatingOverlayManager(
                     (headerDotView?.background as? GradientDrawable)?.setColor(Color.parseColor("#D97757"))
                 }
                 applyStatusText(summaryStatus)
+                if (pendingOutputText.isBlank()) {
+                    applyOutputText(syncedConversationText, scrollToBottom = true)
+                }
             } else {
                 hideInternal()
             }
@@ -398,9 +455,12 @@ class FloatingOverlayManager(
                 if (persistentMode || isAgentRunning) {
                     mascotView?.setSpeaking(isAgentRunning && !isAppInForeground)
                     if (!isAgentRunning) {
-                        outputTextView?.text = ""
-                        outputScrollView?.visibility = View.GONE
-                        syncBubbleHeightLayout()
+                        val idleStatus = OverlayConversationFormatter.formatIdleStatus(
+                            syncedConversationTitle,
+                            syncedConversationText.isNotEmpty()
+                        )
+                        applyStatusText(idleStatus)
+                        applyOutputText(syncedConversationText, scrollToBottom = true)
                         collapseBubble()
                     } else if (isAppInForeground) {
                         collapseBubble()
@@ -621,6 +681,27 @@ class FloatingOverlayManager(
             runCatching { windowManager?.updateViewLayout(mascot, mLp) }
         }
 
+        if (previewHideRunnable == null) {
+            if (!isAgentRunning) {
+                val idleStatus = OverlayConversationFormatter.formatIdleStatus(
+                    syncedConversationTitle,
+                    syncedConversationText.isNotEmpty()
+                )
+                headerLabelView?.text = "PocketAgent"
+                stopBtnView?.visibility = View.GONE
+                applyStatusText(idleStatus)
+                applyOutputText(syncedConversationText, scrollToBottom = true)
+            } else {
+                applyOutputText(
+                    OverlayConversationFormatter.composeLiveDisplay(
+                        syncedConversationText,
+                        pendingOutputText
+                    ),
+                    scrollToBottom = true
+                )
+            }
+        }
+
         if (!isBubbleAttached) {
             val m = readScreenMetrics()
             bLp.width = resolveBubbleWidthPx(m)
@@ -634,6 +715,9 @@ class FloatingOverlayManager(
             runCatching {
                 windowManager?.addView(bubble, bLp)
                 isBubbleAttached = true
+                if (outputScrollView?.visibility == View.VISIBLE) {
+                    outputScrollView?.post { outputScrollView?.fullScroll(View.FOCUS_DOWN) }
+                }
             }
         } else {
             repositionBubble(keepCurrentTop = true)

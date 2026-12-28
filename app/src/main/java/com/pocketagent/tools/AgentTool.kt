@@ -7,7 +7,8 @@ import kotlinx.serialization.json.JsonObject
 data class ToolResult(
     val success: Boolean,
     val content: String,
-    val uiMetadata: Map<String, String> = emptyMap()
+    val uiMetadata: Map<String, String> = emptyMap(),
+    val attachedImagesBase64: List<String> = emptyList()
 )
 
 interface AgentTool {

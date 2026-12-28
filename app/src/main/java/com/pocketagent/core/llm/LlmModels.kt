@@ -22,6 +22,7 @@ data class RemoteModelMetadata(
     val supportsReasoning: Boolean? = null,
     val supportedReasoningEfforts: List<String>? = null,
     val supportsVision: Boolean? = null,
+    val supportsImageGeneration: Boolean? = null,
     val supportsToolCalling: Boolean? = null,
     val fetchedAt: Long = 0L
 )
@@ -32,7 +33,8 @@ data class ResolvedModelCapabilities(
     val supportsVision: Boolean,
     val supportsToolCalling: Boolean,
     val isKnownModel: Boolean,
-    val fromRemoteMetadata: Boolean
+    val fromRemoteMetadata: Boolean,
+    val supportsImageGeneration: Boolean = false
 ) {
     val supportsReasoning: Boolean
         get() = supportedReasoningEfforts.isNotEmpty()
@@ -71,7 +73,8 @@ data class AgentMessage(
     val toolCalls: List<ToolCallRequest>? = null,
     val toolCallId: String? = null,
     val toolName: String? = null,
-    val imageBase64List: List<String>? = null
+    val imageBase64List: List<String>? = null,
+    val isToolAttachment: Boolean = false
 )
 
 sealed interface LlmStreamEvent {

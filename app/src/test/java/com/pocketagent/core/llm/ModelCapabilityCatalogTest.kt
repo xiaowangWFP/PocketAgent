@@ -1,5 +1,6 @@
 package com.pocketagent.core.llm
 
+import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -151,5 +152,73 @@ class ModelCapabilityCatalogTest {
         } finally {
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun parseModelsMetadataAndResolve_detectsVisionAndImageGenerationModalities() {
+        val provider = OpenAiCompatibleProvider(
+            profile = ModelProfile(
+                id = "test",
+                name = "Test",
+                type = ProviderType.OPENAI_COMPATIBLE,
+                baseUrl = "https://example.com/v1",
+                modelId = "test"
+            ),
+            apiKey = null,
+            httpClient = OkHttpClient()
+        )
+        val raw = """
+            {
+              "data": [
+                {
+                  "id": "vendor/img-gen-output",
+                  "architecture": { "output_modalities": ["image"], "input_modalities": ["text"] }
+                },
+                {
+                  "id": "vendor/modality-arrow-gen",
+                  "architecture": { "modality": "text->image" }
+                },
+                {
+                  "id": "vendor/modality-arrow-vision",
+                  "architecture": { "modality": "text+image->text" }
+                },
+                {
+                  "id": "vendor/explicit-flag-gen",
+                  "supports_image_generation": true,
+                  "supports_vision": false
+                },
+                {
+                  "id": "hunyuan-image-alpha"
+                },
+                {
+                  "id": "deepseek-v4.1-flash"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = provider.parseModelsMetadataResponse(raw).associateBy { it.id }
+
+        val imgOut = ModelCapabilityCatalog.resolve("vendor/img-gen-output", remoteMeta = parsed["vendor/img-gen-output"])
+        assertTrue(imgOut.supportsImageGeneration)
+        assertFalse(imgOut.supportsVision)
+        assertTrue(imgOut.fromRemoteMetadata)
+
+        val arrowGen = ModelCapabilityCatalog.resolve("vendor/modality-arrow-gen", remoteMeta = parsed["vendor/modality-arrow-gen"])
+        assertTrue(arrowGen.supportsImageGeneration)
+        assertFalse(arrowGen.supportsVision)
+
+        val arrowVision = ModelCapabilityCatalog.resolve("vendor/modality-arrow-vision", remoteMeta = parsed["vendor/modality-arrow-vision"])
+        assertTrue(arrowVision.supportsVision)
+        assertFalse(arrowVision.supportsImageGeneration)
+
+        val explicitFlag = ModelCapabilityCatalog.resolve("vendor/explicit-flag-gen", remoteMeta = parsed["vendor/explicit-flag-gen"])
+        assertTrue(explicitFlag.supportsImageGeneration)
+        assertFalse(explicitFlag.supportsVision)
+
+        assertTrue(OpenAiCompatibleProvider.isLikelyImageGenerationModel("hunyuan-image-alpha"))
+        assertFalse(OpenAiCompatibleProvider.isLikelyImageGenerationModel("deepseek-v4.1-flash"))
+        assertTrue(ModelCapabilityCatalog.resolve("hunyuan-image-alpha").supportsImageGeneration)
+        assertFalse(ModelCapabilityCatalog.resolve("deepseek-v4.1-flash").supportsImageGeneration)
     }
 }

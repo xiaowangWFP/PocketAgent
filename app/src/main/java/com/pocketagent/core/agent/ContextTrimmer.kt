@@ -55,7 +55,7 @@ class ContextTrimmer {
             if (msg.role == "assistant" && !msg.toolCalls.isNullOrEmpty()) {
                 val group = mutableListOf(msg)
                 i++
-                while (i < rest.size && rest[i].role == "tool") {
+                while (i < rest.size && (rest[i].role == "tool" || rest[i].isToolAttachment)) {
                     group += rest[i]
                     i++
                 }
@@ -78,8 +78,10 @@ class ContextTrimmer {
             used += groupTokens
         }
 
-        // Never start with orphan tool messages
-        while (kept.isNotEmpty() && kept.first().firstOrNull()?.role == "tool") {
+        // Never start with orphan tool or tool-attachment messages
+        while (kept.isNotEmpty() &&
+            kept.first().firstOrNull()?.let { it.role == "tool" || it.isToolAttachment } == true
+        ) {
             kept.removeFirst()
         }
 
@@ -109,7 +111,7 @@ class ContextTrimmer {
         val screenIndexSet = screenIndices.toSet()
         val toFold = screenIndices.dropLast(1).filter { idx ->
             val interveningTokens = ((idx + 1) until lastScreenIdx).sumOf { k ->
-                if (k !in screenIndexSet && messages[k].role != "assistant") {
+                if (k !in screenIndexSet && messages[k].role != "assistant" && !messages[k].isToolAttachment) {
                     estimateMessageTokens(messages[k])
                 } else {
                     0
@@ -128,6 +130,32 @@ class ContextTrimmer {
         }
     }
 
+    /**
+     * Releases base64 image payloads from older transient tool-attachment messages while keeping
+     * the most recent [maxKeptImageMessages] frames intact. Real user uploads are never touched.
+     */
+    fun pruneOldToolAttachmentImages(
+        messages: List<AgentMessage>,
+        maxKeptImageMessages: Int = 3
+    ): List<AgentMessage> {
+        val imageIndices = messages.indices.filter { idx ->
+            val msg = messages[idx]
+            msg.isToolAttachment && !msg.imageBase64List.isNullOrEmpty()
+        }
+        if (imageIndices.size <= maxKeptImageMessages) return messages
+        val toPrune = imageIndices.dropLast(maxKeptImageMessages.coerceAtLeast(0)).toSet()
+        return messages.mapIndexed { idx, msg ->
+            if (idx !in toPrune) {
+                msg
+            } else {
+                msg.copy(
+                    content = "[历史工具画面已释放以节省上下文]",
+                    imageBase64List = null
+                )
+            }
+        }
+    }
+
     private fun containsScreenSnapshot(content: String): Boolean {
         if (content.contains("[当前屏幕]")) return true
         return content.contains("App: ") && nodeLineRegex.containsMatchIn(content)
@@ -142,9 +170,16 @@ class ContextTrimmer {
             ""
         }
         val screenPart = if (hasMarker) content.substringAfter(marker) else content
-        val pkg = appLineRegex.find(screenPart)?.groupValues?.get(1) ?: "unknown"
-        val nodeCount = nodeLineRegex.findAll(screenPart).count()
-        val summary = "[历史屏幕已折叠: $pkg，共 $nodeCount 个节点]"
+        val supplementMarkers = listOf("\n\n[视觉截屏补充]\n", "\n\n[屏幕离线OCR补充]\n")
+        val supplementStart = supplementMarkers
+            .map { screenPart.indexOf(it) }
+            .filter { it >= 0 }
+            .minOrNull()
+        val nodePart = if (supplementStart != null) screenPart.substring(0, supplementStart) else screenPart
+        val supplementPart = if (supplementStart != null) screenPart.substring(supplementStart) else ""
+        val pkg = appLineRegex.find(nodePart)?.groupValues?.get(1) ?: "unknown"
+        val nodeCount = nodeLineRegex.findAll(nodePart).count()
+        val summary = "[历史屏幕已折叠: $pkg，共 $nodeCount 个节点]$supplementPart"
         return if (prefix.isNotEmpty()) "$prefix\n$summary" else summary
     }
 }

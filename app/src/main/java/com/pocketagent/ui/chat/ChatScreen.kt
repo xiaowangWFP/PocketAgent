@@ -28,7 +28,6 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -77,8 +76,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
@@ -1500,7 +1502,8 @@ private fun AssistantBlock(
             ThinkingProcessBlock(
                 trace = displayTrace,
                 isStreaming = msg.isStreaming,
-                activeHint = if (msg.isStreaming) activeHint else null
+                activeHint = if (msg.isStreaming) activeHint else null,
+                workDurationMs = msg.uiMeta["workDurationMs"]?.toLongOrNull()
             )
         }
 
@@ -1678,14 +1681,21 @@ private fun AssistantBlock(
 private fun ThinkingProcessBlock(
     trace: List<ThinkingTraceItem>,
     isStreaming: Boolean,
-    activeHint: String?
+    activeHint: String?,
+    workDurationMs: Long? = null
 ) {
     val colors = PocketTheme.colors
     var expanded by remember { mutableStateOf(false) }
-    var expandedToolCallId by remember { mutableStateOf<String?>(null) }
+    var detailsExpanded by remember { mutableStateOf(true) }
+    var expandedThoughtIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var expandedToolCallIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     val chevronRotation by animateFloatAsState(
         targetValue = if (expanded) 90f else 0f,
         label = "thinking_process_chevron"
+    )
+    val categoryChevronRotation by animateFloatAsState(
+        targetValue = if (detailsExpanded) 90f else 0f,
+        label = "thinking_category_chevron"
     )
     val toolCalls = remember(trace) {
         trace.filterIsInstance<ThinkingTraceItem.ToolCall>()
@@ -1693,22 +1703,30 @@ private fun ThinkingProcessBlock(
     val runningTool = remember(toolCalls) {
         toolCalls.lastOrNull { it.isRunning }
     }
-    val headerText = remember(trace, isStreaming, activeHint, toolCalls.size, runningTool?.toolName) {
+    val categorySummary = remember(toolCalls) {
+        summarizeToolCategories(toolCalls)
+    }
+    val headerText = remember(trace.size, isStreaming, activeHint, toolCalls.size, runningTool?.callId, workDurationMs) {
         when {
-            isStreaming && runningTool != null -> "思考过程 · 调用 ${runningTool.toolName}…"
-            isStreaming && !activeHint.isNullOrBlank() -> "思考过程 · $activeHint"
-            isStreaming -> "思考过程 · 思考中…"
-            toolCalls.isNotEmpty() -> "思考过程 · 调用了 ${toolCalls.size} 个工具"
+            isStreaming && runningTool != null -> {
+                val rd = formatToolRowDisplay(runningTool, isRunning = true)
+                listOfNotNull(rd.verb, rd.badge, rd.subject.takeIf { it.isNotBlank() }).joinToString(" ") + "…"
+            }
+            isStreaming && !activeHint.isNullOrBlank() -> activeHint
+            isStreaming -> "思考中…"
+            workDurationMs != null && workDurationMs > 0L -> "已工作 ${formatWorkDuration(workDurationMs)}"
+            toolCalls.isNotEmpty() -> "思考过程 · ${toolCalls.size} 步"
             else -> "思考过程"
         }
     }
 
     Column(modifier = Modifier.fillMaxWidth()) {
+        // Level 1: Total work duration / live status header
         Row(
             modifier = Modifier
                 .clip(RoundedCornerShape(8.dp))
                 .clickable { expanded = !expanded }
-                .padding(horizontal = 4.dp, vertical = 3.dp),
+                .padding(horizontal = 2.dp, vertical = 3.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp)
         ) {
@@ -1718,9 +1736,9 @@ private fun ThinkingProcessBlock(
                     strokeWidth = 1.6.dp,
                     color = colors.accent
                 )
-            } else if (toolCalls.isNotEmpty()) {
+            } else {
                 Icon(
-                    imageVector = AppIcons.Wrench,
+                    imageVector = AppIcons.Sparkle,
                     contentDescription = null,
                     tint = colors.accent,
                     modifier = Modifier.size(12.dp)
@@ -1746,108 +1764,245 @@ private fun ThinkingProcessBlock(
         }
 
         AnimatedVisibility(visible = expanded) {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 10.dp, top = 4.dp, bottom = 2.dp)
-                    .height(IntrinsicSize.Min)
+                    .padding(start = 6.dp, top = 2.dp, bottom = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
-                Box(
-                    modifier = Modifier
-                        .width(2.dp)
-                        .fillMaxHeight()
-                        .background(colors.border)
-                )
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(start = 10.dp, top = 2.dp, bottom = 2.dp),
-                    verticalArrangement = Arrangement.spacedBy(7.dp)
-                ) {
-                    trace.forEach { item ->
-                        when (item) {
-                            is ThinkingTraceItem.Thought -> {
-                                if (item.text.isNotBlank()) {
-                                    SelectionContainer {
-                                        Text(
-                                            text = item.text,
-                                            fontSize = 12.5.sp,
-                                            lineHeight = 19.sp,
-                                            fontStyle = FontStyle.Italic,
-                                            color = colors.text2
+                // Level 2: Category intent summary row
+                if (categorySummary.isNotBlank()) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable { detailsExpanded = !detailsExpanded }
+                            .padding(horizontal = 4.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = categorySummary,
+                            fontSize = 11.5.sp,
+                            color = colors.text3,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        Icon(
+                            imageVector = AppIcons.ChevronRight,
+                            contentDescription = null,
+                            tint = colors.text3,
+                            modifier = Modifier
+                                .size(12.dp)
+                                .rotate(categoryChevronRotation)
+                        )
+                    }
+                }
+
+                // Level 3: Borderless progressive-disclosure timeline items
+                AnimatedVisibility(visible = categorySummary.isBlank() || detailsExpanded) {
+                    val railColor = colors.borderSoft
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 8.dp, top = 2.dp)
+                            .drawBehind {
+                                drawRect(
+                                    color = railColor,
+                                    topLeft = Offset.Zero,
+                                    size = Size(1.5.dp.toPx(), size.height)
+                                )
+                            }
+                            .padding(start = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        trace.forEachIndexed { idx, item ->
+                            when (item) {
+                                is ThinkingTraceItem.Thought -> {
+                                    if (item.text.isNotBlank()) {
+                                        val isActiveThought = isStreaming && idx == trace.lastIndex
+                                        val thoughtOpen = item.id in expandedThoughtIds
+                                        val durText = formatThoughtDuration(item.durationMs)
+                                        val thoughtLabel = when {
+                                            isActiveThought -> "思考中…"
+                                            durText.isNotEmpty() -> "思考了 $durText"
+                                            else -> "思考片段"
+                                        }
+                                        val thoughtChevron by animateFloatAsState(
+                                            targetValue = if (thoughtOpen) 90f else 0f,
+                                            label = "thought_chevron_${item.id}"
                                         )
+                                        Column(modifier = Modifier.fillMaxWidth()) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(6.dp))
+                                                    .clickable {
+                                                        expandedThoughtIds = if (thoughtOpen) {
+                                                            expandedThoughtIds - item.id
+                                                        } else {
+                                                            expandedThoughtIds + item.id
+                                                        }
+                                                    }
+                                                    .padding(horizontal = 2.dp, vertical = 3.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = AppIcons.Sparkle,
+                                                    contentDescription = null,
+                                                    tint = colors.accent,
+                                                    modifier = Modifier.size(11.dp)
+                                                )
+                                                Text(
+                                                    text = thoughtLabel,
+                                                    fontSize = 12.sp,
+                                                    color = colors.text2,
+                                                    maxLines = 1
+                                                )
+                                                Icon(
+                                                    imageVector = AppIcons.ChevronRight,
+                                                    contentDescription = null,
+                                                    tint = colors.text3,
+                                                    modifier = Modifier
+                                                        .size(11.dp)
+                                                        .rotate(thoughtChevron)
+                                                )
+                                            }
+                                            AnimatedVisibility(visible = thoughtOpen) {
+                                                val thoughtRail = colors.border
+                                                SelectionContainer {
+                                                    Text(
+                                                        text = item.text,
+                                                        fontSize = 12.sp,
+                                                        lineHeight = 18.sp,
+                                                        fontStyle = FontStyle.Italic,
+                                                        color = colors.text2,
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .padding(start = 6.dp, top = 2.dp, bottom = 4.dp)
+                                                            .drawBehind {
+                                                                drawRect(
+                                                                    color = thoughtRail,
+                                                                    topLeft = Offset.Zero,
+                                                                    size = Size(2.dp.toPx(), size.height)
+                                                                )
+                                                            }
+                                                            .padding(start = 10.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
                                     }
                                 }
-                            }
-                            is ThinkingTraceItem.ToolCall -> {
-                                val rowOpen = expandedToolCallId == item.callId
-                                Surface(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable {
-                                            expandedToolCallId = if (rowOpen) null else item.callId
-                                        },
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = colors.surface,
-                                    border = BorderStroke(1.dp, colors.borderSoft)
-                                ) {
-                                    Column(
-                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
-                                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                                    ) {
+                                is ThinkingTraceItem.ToolCall -> {
+                                    val itemRunning = isStreaming && item.isRunning
+                                    val rowOpen = item.callId in expandedToolCallIds
+                                    val display = remember(item.toolName, item.argumentsJson, item.summary, itemRunning) {
+                                        formatToolRowDisplay(item, itemRunning)
+                                    }
+                                    val toolChevron by animateFloatAsState(
+                                        targetValue = if (rowOpen) 90f else 0f,
+                                        label = "tool_chevron_${item.callId}"
+                                    )
+                                    Column(modifier = Modifier.fillMaxWidth()) {
                                         Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .clickable {
+                                                    expandedToolCallIds = if (rowOpen) {
+                                                        expandedToolCallIds - item.callId
+                                                    } else {
+                                                        expandedToolCallIds + item.callId
+                                                    }
+                                                }
+                                                .padding(horizontal = 2.dp, vertical = 3.dp),
                                             verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
                                         ) {
                                             Text(
-                                                text = item.toolName,
-                                                fontFamily = FontFamily.Monospace,
-                                                fontSize = 10.5.sp,
-                                                fontWeight = FontWeight.Medium,
-                                                color = colors.text,
-                                                modifier = Modifier
-                                                    .clip(RoundedCornerShape(5.dp))
-                                                    .background(colors.surface2)
-                                                    .padding(horizontal = 5.dp, vertical = 1.5.dp)
+                                                text = display.verb,
+                                                fontSize = 12.sp,
+                                                color = colors.text3,
+                                                maxLines = 1
                                             )
-                                            Text(
-                                                text = if (item.isRunning) "执行中…" else item.summary.ifBlank { item.toolName },
-                                                fontSize = 11.sp,
-                                                color = colors.text2,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f)
-                                            )
-                                            if (!item.isRunning && item.durationMs > 0L) {
+                                            if (!display.badge.isNullOrBlank()) {
                                                 Text(
-                                                    text = "${item.durationMs}ms",
+                                                    text = display.badge,
                                                     fontFamily = FontFamily.Monospace,
-                                                    fontSize = 9.5.sp,
-                                                    color = colors.text3
+                                                    fontSize = 10.5.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = colors.text,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(5.dp))
+                                                        .background(colors.surface2)
+                                                        .padding(horizontal = 5.dp, vertical = 1.dp)
+                                                )
+                                            }
+                                            if (display.subject.isNotBlank()) {
+                                                Text(
+                                                    text = display.subject,
+                                                    fontSize = 12.sp,
+                                                    color = colors.text2,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f, fill = false)
                                                 )
                                             }
                                             when {
-                                                item.isRunning -> CircularProgressIndicator(
-                                                    modifier = Modifier.size(12.dp),
-                                                    strokeWidth = 1.6.dp,
+                                                itemRunning -> CircularProgressIndicator(
+                                                    modifier = Modifier.size(11.dp),
+                                                    strokeWidth = 1.5.dp,
                                                     color = colors.accent
                                                 )
-                                                item.success -> Icon(
-                                                    imageVector = AppIcons.Check,
-                                                    contentDescription = "成功",
-                                                    tint = colors.success,
-                                                    modifier = Modifier.size(13.dp)
-                                                )
-                                                else -> Icon(
+                                                !item.success -> Icon(
                                                     imageVector = Icons.Rounded.Close,
                                                     contentDescription = "失败",
                                                     tint = colors.danger,
-                                                    modifier = Modifier.size(13.dp)
+                                                    modifier = Modifier.size(12.dp)
                                                 )
                                             }
+                                            Icon(
+                                                imageVector = AppIcons.ChevronRight,
+                                                contentDescription = null,
+                                                tint = colors.text3,
+                                                modifier = Modifier
+                                                    .size(11.dp)
+                                                    .rotate(toolChevron)
+                                            )
                                         }
                                         AnimatedVisibility(visible = rowOpen) {
-                                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(start = 6.dp, top = 2.dp, bottom = 5.dp)
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .background(colors.codeBg)
+                                                    .padding(8.dp),
+                                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                                            ) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                ) {
+                                                    Text(
+                                                        text = item.toolName,
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontSize = 10.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = colors.text2
+                                                    )
+                                                    if (!itemRunning && item.durationMs > 0L) {
+                                                        Text(
+                                                            text = "${item.durationMs}ms",
+                                                            fontFamily = FontFamily.Monospace,
+                                                            fontSize = 9.5.sp,
+                                                            color = colors.text3
+                                                        )
+                                                    }
+                                                }
                                                 if (item.argumentsJson.isNotBlank()) {
                                                     Text(
                                                         text = "参数",
@@ -1863,12 +2018,7 @@ private fun ThinkingProcessBlock(
                                                             lineHeight = 14.5.sp,
                                                             color = colors.text2,
                                                             maxLines = 6,
-                                                            overflow = TextOverflow.Ellipsis,
-                                                            modifier = Modifier
-                                                                .fillMaxWidth()
-                                                                .clip(RoundedCornerShape(6.dp))
-                                                                .background(colors.codeBg)
-                                                                .padding(6.dp)
+                                                            overflow = TextOverflow.Ellipsis
                                                         )
                                                     }
                                                 }
@@ -1887,12 +2037,7 @@ private fun ThinkingProcessBlock(
                                                             lineHeight = 14.5.sp,
                                                             color = colors.text2,
                                                             maxLines = 8,
-                                                            overflow = TextOverflow.Ellipsis,
-                                                            modifier = Modifier
-                                                                .fillMaxWidth()
-                                                                .clip(RoundedCornerShape(6.dp))
-                                                                .background(colors.codeBg)
-                                                                .padding(6.dp)
+                                                            overflow = TextOverflow.Ellipsis
                                                         )
                                                     }
                                                 }

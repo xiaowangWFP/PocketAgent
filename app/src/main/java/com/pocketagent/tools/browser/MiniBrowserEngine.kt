@@ -534,15 +534,24 @@ class MiniBrowserEngine(
         } ?: return@withLock ToolResult(false, "截取网页画面失败（页面可能尚未完成渲染）。")
 
         val question = prompt?.ifBlank { null } ?: "请描述当前网页画面中的关键内容、图表数据或界面提示。"
-        val profile = modelRouter?.getActiveProfile()
-        val canVision = profile != null &&
+        val router = modelRouter
+        val profile = router?.getActiveProfile()
+        if (router != null &&
+            profile != null &&
             profile.type == ProviderType.OPENAI_COMPATIBLE &&
-            (profile.capabilities.supportsVision || OpenAiCompatibleProvider.isLikelyVisionModel(profile.modelId))
-
-        if (canVision && profile != null && modelRouter != null) {
+            router.resolveCapabilities(profile).supportsVision
+        ) {
             val b64 = withContext(Dispatchers.IO) { ImageAttachmentHelper.encodeFileToBase64Jpeg(savedFile) }
             if (b64 != null) {
-                val descRes = modelRouter.createProvider(profile).describeImage(b64, question)
+                if (prompt.isNullOrBlank()) {
+                    return@withLock ToolResult(
+                        success = true,
+                        content = "已截取当前网页画面（${savedFile.name}），请直接查看附带图片内容。",
+                        uiMetadata = emptyMap(),
+                        attachedImagesBase64 = listOf(b64)
+                    )
+                }
+                val descRes = router.createProvider(profile).describeImage(b64, question)
                 if (descRes.isSuccess) {
                     return@withLock ToolResult(
                         success = true,

@@ -100,7 +100,8 @@ class ScheduledTaskWorker(
             customPrompt = settings.customSystemPrompt,
             enabledSkills = container.pluginManager.enabledSkills(),
             executionMode = execMode,
-            sandboxPath = container.pathValidator.sandboxRootCanonical
+            sandboxPath = container.pathValidator.sandboxRootCanonical,
+            shizukuActive = container.shizukuManager.isActiveAndReady()
         ) + "\n\n（当前为后台定时任务模式：$bgModeLabel，并输出简洁中文摘要。）"
 
         val bgRuntime = AgentRuntime(

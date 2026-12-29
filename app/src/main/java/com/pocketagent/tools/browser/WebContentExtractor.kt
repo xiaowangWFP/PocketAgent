@@ -450,4 +450,13 @@ object WebContentExtractor {
         "bottom" -> "window.scrollTo(0, document.documentElement.scrollHeight);"
         else -> "window.scrollBy(0, Math.round(window.innerHeight * 0.8));"
     }
+
+    fun isBrowserErrorPage(loadError: String?, page: ExtractedWebPage?): Boolean {
+        if (!loadError.isNullOrBlank()) return true
+        val url = page?.url?.trim()?.lowercase().orEmpty()
+        if (url.startsWith("chrome-error://") || url.startsWith("about:neterror")) return true
+        val text = page?.text.orEmpty()
+        if (url.isEmpty() && text.contains("net::ERR_", ignoreCase = true)) return true
+        return false
+    }
 }

@@ -4,6 +4,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -31,9 +32,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.pocketagent.ui.theme.AppIcons
@@ -191,5 +195,63 @@ fun PocketTopBar(
         if (bordered) {
             HorizontalDivider(thickness = 1.dp, color = colors.borderSoft)
         }
+    }
+}
+
+/**
+ * Pixel cat-ear robot brand mark matching `ic_launcher_foreground.xml` (24x24 grid).
+ */
+@Composable
+fun PocketCatLogo(
+    size: Dp = 44.dp,
+    modifier: Modifier = Modifier
+) {
+    val bgColor = Color(0xFF1E1D1B)
+    val cream = Color(0xFFFAF9F5)
+    val bevel = Color(0xFFE4DEC9)
+    val visor = Color(0xFF1F1E1D)
+    val coral = Color(0xFFD97757)
+    val coralSoft = Color(0xFFEB8B6B)
+    val blush = Color(0xFFF4A3AE)
+
+    Canvas(
+        modifier = modifier
+            .size(size)
+            .clip(RoundedCornerShape(percent = 28))
+            .background(bgColor)
+    ) {
+        val u = this.size.width / 24f
+        fun px(x: Int, y: Int, w: Int, h: Int, color: Color) {
+            drawRect(
+                color = color,
+                topLeft = Offset(x * u, y * u),
+                size = Size(w * u + 0.5f, h * u + 0.5f)
+            )
+        }
+        // Stepped pixel cat ears
+        px(6, 5, 1, 1, cream)
+        px(6, 6, 2, 1, cream)
+        px(6, 7, 3, 2, cream)
+        px(17, 5, 1, 1, cream)
+        px(16, 6, 2, 1, cream)
+        px(15, 7, 3, 2, cream)
+        // Head body + bottom bevel
+        px(6, 8, 12, 1, cream)
+        px(5, 9, 14, 9, cream)
+        px(6, 18, 12, 1, bevel)
+        // Coral inner-ear pixels
+        px(7, 7, 1, 1, coral)
+        px(16, 7, 1, 1, coral)
+        // Dark visor screen
+        px(7, 10, 10, 7, visor)
+        // 2x2 glowing coral eyes + 1x1 cream glints
+        px(8, 11, 2, 2, coral)
+        px(8, 11, 1, 1, cream)
+        px(14, 11, 2, 2, coral)
+        px(14, 11, 1, 1, cream)
+        // Pink blush + coral smile
+        px(7, 14, 1, 1, blush)
+        px(16, 14, 1, 1, blush)
+        px(11, 14, 2, 1, coralSoft)
     }
 }

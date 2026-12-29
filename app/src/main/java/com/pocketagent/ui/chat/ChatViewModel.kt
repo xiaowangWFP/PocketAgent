@@ -16,6 +16,7 @@ import com.pocketagent.core.agent.ExecutionMode
 import com.pocketagent.core.agent.PendingApproval
 import com.pocketagent.core.agent.StoredHistoryItem
 import com.pocketagent.core.llm.AgentMessage
+import com.pocketagent.core.llm.ModelCapabilityCatalog
 import com.pocketagent.core.llm.ModelProfile
 import com.pocketagent.core.llm.OpenAiCompatibleProvider
 import com.pocketagent.core.llm.ProviderType
@@ -23,6 +24,7 @@ import com.pocketagent.core.llm.RemoteModelMetadata
 import com.pocketagent.core.llm.ResolvedModelCapabilities
 import com.pocketagent.core.llm.ToolCallRequest
 import com.pocketagent.core.llm.ToolStepRecord
+import com.pocketagent.core.llm.displayModelName
 import com.pocketagent.data.db.ChatMessageEntity
 import com.pocketagent.data.db.ChatSessionEntity
 import com.pocketagent.data.prefs.AppSettingsPrefs
@@ -525,6 +527,16 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
             val (effectiveProfile, routingNotice) = withContext(Dispatchers.IO) {
                 container.modelRouter.resolveProfileForPrompt(text, profile)
             }
+            val effectiveCaps = container.modelRouter.resolveCapabilities(effectiveProfile)
+            val effectiveEffort = ModelCapabilityCatalog.resolveEffectiveReasoningEffort(
+                requested = settingsSnap.reasoningEffort,
+                supportedEfforts = effectiveCaps.supportedReasoningEfforts
+            ) ?: AppSettingsPrefs.REASONING_NONE
+            val displayModelName = effectiveProfile.displayModelName()
+            if (displayModelName.isNotBlank()) {
+                uiMeta["modelName"] = displayModelName
+            }
+            uiMeta["reasoningEffort"] = effectiveEffort
             val provider = container.modelRouter.createProvider(effectiveProfile)
 
             // User-configured auto-compaction before running the new turn
@@ -664,7 +676,16 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                     systemPrompt = systemPrompt,
                     historyMessages = effectiveHistory,
                     userInput = effectiveUserInput,
-                    userImageBase64List = userImagesB64
+                    userImageBase64List = userImagesB64,
+                    onToolProgress = { hint ->
+                        if (hint.isNotBlank()) {
+                            _uiState.value = _uiState.value.copy(activeToolHint = hint)
+                            AgentForegroundService.update(container.appContext, hint)
+                            if (useOverlay) {
+                                container.floatingOverlayManager.updateStatus(hint)
+                            }
+                        }
+                    }
                 ).collect { event ->
                     when (event) {
                         is AgentEvent.AssistantReasoningDelta -> {
@@ -940,8 +961,11 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                 overlayApprovalJob?.cancel()
                 overlayApprovalJob = null
                 if (keepOverlayAfterFinish) {
+                    val finalStatus = overlayFinishStatus ?: if (wasCancelled) "已停止" else "已完成"
+                    val shouldCelebrate = !wasCancelled && finalStatus != "运行异常" && finalStatus != "已停止"
                     container.floatingOverlayManager.onAgentRunFinished(
-                        overlayFinishStatus ?: if (wasCancelled) "已停止" else "已完成"
+                        summaryStatus = finalStatus,
+                        celebrate = shouldCelebrate
                     )
                 } else {
                     container.floatingOverlayManager.hide()
@@ -963,6 +987,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                                         msg.thinkingTrace,
                                         if (wasCancelled) "已手动停止" else "执行中断"
                                     ),
+                                    uiMeta = msg.uiMeta + uiMeta,
                                     isStreaming = false
                                 )
                             } else {
@@ -994,7 +1019,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
         overlayApprovalJob = null
         container.safetyGuard.clearPending()
         if (settings.value.persistentFloatingIcon) {
-            container.floatingOverlayManager.onAgentRunFinished("已停止")
+            container.floatingOverlayManager.onAgentRunFinished("已停止", celebrate = false)
         } else {
             container.floatingOverlayManager.hide()
         }

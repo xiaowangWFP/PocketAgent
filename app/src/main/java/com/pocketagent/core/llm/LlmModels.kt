@@ -108,3 +108,10 @@ data class ToolStepRecord(
     val durationMs: Long,
     val narration: String = ""
 )
+
+fun ModelProfile.displayModelName(): String =
+    if (type == ProviderType.LOCAL_ON_DEVICE) {
+        name.ifBlank { modelId }
+    } else {
+        modelId.ifBlank { name }
+    }

@@ -495,4 +495,48 @@ class OpenAiCompatibleProviderTest {
         assertEquals(64_000, plain.contextLength)
         assertEquals(false, plain.supportsReasoning)
     }
+
+    @Test
+    fun buildChatRequestBody_whenToolsEmpty_serializesAssistantToolCallHistoryWithoutEmptyContent() {
+        val profile = ModelProfile(
+            id = "wrap1",
+            name = "Wrap",
+            type = ProviderType.OPENAI_COMPATIBLE,
+            baseUrl = "https://example.com/v1",
+            modelId = "kimi-k3.2-flash",
+            capabilities = ModelCapabilities(supportsToolCalling = true)
+        )
+        val provider = OpenAiCompatibleProvider(profile, apiKey = null, httpClient = OkHttpClient())
+        val messages = listOf(
+            AgentMessage(role = "user", content = "帮我下个应用"),
+            AgentMessage(
+                role = "assistant",
+                content = "",
+                toolCalls = listOf(
+                    ToolCallRequest(
+                        id = "c1",
+                        name = "web_browser",
+                        argumentsJson = """{"action":"open","url":"https://github.com"}"""
+                    )
+                )
+            ),
+            AgentMessage(role = "tool", content = "", toolCallId = "c1", toolName = "web_browser")
+        )
+        val body = provider.buildChatRequestBody(
+            messages = messages,
+            tools = emptyList(),
+            useNativeTools = false,
+            stream = true
+        )
+        val encodedMessages = body["messages"] as kotlinx.serialization.json.JsonArray
+        assertEquals(3, encodedMessages.size)
+        for (elem in encodedMessages) {
+            val obj = elem as kotlinx.serialization.json.JsonObject
+            val content = obj["content"]!!.toString().trim('"')
+            assertTrue("Message content must not be empty: $obj", content.isNotBlank())
+        }
+        val assistantMsg = encodedMessages[1].toString()
+        assertTrue(assistantMsg.contains("web_browser"))
+        assertTrue(assistantMsg.contains("https://github.com"))
+    }
 }

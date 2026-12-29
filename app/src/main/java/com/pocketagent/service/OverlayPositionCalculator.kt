@@ -1,5 +1,7 @@
 package com.pocketagent.service
 
+import kotlin.math.roundToInt
+
 /**
  * Pure JVM placement math for the two-window floating overlay (`Gravity.TOP | Gravity.START`).
  * The fixed-size mascot window never resizes or jumps when opening or closing the bubble window.
@@ -81,6 +83,52 @@ object OverlayPositionCalculator {
 
     fun dockedMascotX(screenW: Int, mascotSize: Int): Int =
         screenW - mascotSize / 2
+
+    fun repositionMascotForScreenChange(
+        currentX: Int,
+        currentY: Int,
+        isDocked: Boolean,
+        mascotSize: Int,
+        oldScreenW: Int,
+        oldScreenH: Int,
+        oldSafeLeft: Int,
+        oldSafeTop: Int,
+        oldSafeRight: Int,
+        oldSafeBottom: Int,
+        newScreenW: Int,
+        newScreenH: Int,
+        newSafeLeft: Int,
+        newSafeTop: Int,
+        newSafeRight: Int,
+        newSafeBottom: Int
+    ): Pair<Int, Int> {
+        val newMaxX = (newScreenW - newSafeRight - mascotSize).coerceAtLeast(newSafeLeft)
+        val newMaxY = (newScreenH - newSafeBottom - mascotSize).coerceAtLeast(newSafeTop)
+
+        val newY = if (oldScreenH != newScreenH) {
+            val oldUsableH = (oldScreenH - oldSafeTop - oldSafeBottom - mascotSize).coerceAtLeast(1)
+            val ratioY = ((currentY - oldSafeTop).toFloat() / oldUsableH.toFloat()).coerceIn(0f, 1f)
+            val newUsableH = (newMaxY - newSafeTop).coerceAtLeast(0)
+            (newSafeTop + (ratioY * newUsableH).roundToInt()).coerceIn(newSafeTop, newMaxY)
+        } else {
+            currentY.coerceIn(newSafeTop, newMaxY)
+        }
+
+        if (isDocked) {
+            return dockedMascotX(newScreenW, mascotSize) to newY
+        }
+
+        val newX = if (oldScreenW != newScreenW) {
+            val oldUsableW = (oldScreenW - oldSafeLeft - oldSafeRight - mascotSize).coerceAtLeast(1)
+            val ratioX = ((currentX - oldSafeLeft).toFloat() / oldUsableW.toFloat()).coerceIn(0f, 1f)
+            val newUsableW = (newMaxX - newSafeLeft).coerceAtLeast(0)
+            (newSafeLeft + (ratioX * newUsableW).roundToInt()).coerceIn(newSafeLeft, newMaxX)
+        } else {
+            currentX.coerceIn(newSafeLeft, newMaxX)
+        }
+
+        return newX to newY
+    }
 
     fun computeBubblePlacement(
         mascotX: Int,

@@ -145,6 +145,11 @@ class LowLevelToolsTest {
             })
             assertFalse(resTimeout.success)
             assertTrue(resTimeout.content.contains("超时"))
+
+            // Per-tool executionTimeoutMs honors timeoutSec up to 120s
+            assertEquals(100_000L, tool.executionTimeoutMs(buildJsonObject { put("timeoutSec", 90) }, 30_000L))
+            assertEquals(130_000L, tool.executionTimeoutMs(buildJsonObject { put("timeoutSec", 300) }, 30_000L))
+            assertEquals(30_000L, tool.executionTimeoutMs(buildJsonObject { put("timeoutSec", 5) }, 30_000L))
         } finally {
             tempDir.deleteRecursively()
         }

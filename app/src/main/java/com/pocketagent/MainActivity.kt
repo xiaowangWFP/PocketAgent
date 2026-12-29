@@ -74,6 +74,7 @@ import com.pocketagent.data.worker.ScreenshotIndexWorker
 import com.pocketagent.ui.automations.AutomationsScreen
 import com.pocketagent.ui.chat.ChatScreen
 import com.pocketagent.ui.chat.ChatViewModel
+import com.pocketagent.ui.common.PocketCatLogo
 import com.pocketagent.ui.history.HistoryScreen
 import com.pocketagent.ui.plugins.PluginsScreen
 import com.pocketagent.ui.settings.SettingsScreen
@@ -386,6 +387,8 @@ private fun PocketNavigationDrawerContent(
                     .padding(horizontal = 6.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                PocketCatLogo(size = 26.dp)
+                Spacer(modifier = Modifier.width(9.dp))
                 Text(
                     text = "PocketAgent",
                     fontFamily = FontFamily.Serif,

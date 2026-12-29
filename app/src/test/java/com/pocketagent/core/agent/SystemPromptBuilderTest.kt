@@ -97,6 +97,7 @@ class SystemPromptBuilderTest {
         assertFalse(p1.contains("system_calendar_alarm"))
         assertFalse(p1.contains("search_contacts"))
         assertTrue(p1.contains("调整单轮最大思考步数"))
+        assertTrue(p1.contains("及时止损与汇报"))
 
         val staticRulesIdx = p1.indexOf("核心规范")
         val dateIdx = p1.indexOf("当前日期：")

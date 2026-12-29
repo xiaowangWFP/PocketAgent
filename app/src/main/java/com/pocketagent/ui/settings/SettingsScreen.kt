@@ -782,6 +782,12 @@ fun SettingsScreen(
                                     )
                                 }
                             }
+                            Text(
+                                text = "到达上限时，若任务正顺利推进会自动宽限最多 3 步完成收尾；若受阻则自动停下汇报原因并保留全部进度。",
+                                fontSize = 11.5.sp,
+                                color = colors.text3,
+                                lineHeight = 16.sp
+                            )
                         }
                     }
 

@@ -286,18 +286,13 @@ class AppContainer(context: Context) {
         maxStepsProvider = {
             settingsPrefs.snapshot().maxAgentSteps
         },
-        reasoningEffortProvider = {
-            val active = modelRouter.getActiveProfile()
+        reasoningEffortProvider = { runProfile ->
             val requested = settingsPrefs.snapshot().reasoningEffort
-            if (active != null) {
-                val resolved = modelRouter.resolveCapabilities(active)
-                ModelCapabilityCatalog.resolveEffectiveReasoningEffort(
-                    requested = requested,
-                    supportedEfforts = resolved.supportedReasoningEfforts
-                )
-            } else {
-                requested
-            }
+            val resolved = modelRouter.resolveCapabilities(runProfile)
+            ModelCapabilityCatalog.resolveEffectiveReasoningEffort(
+                requested = requested,
+                supportedEfforts = resolved.supportedReasoningEfforts
+            )
         },
         contextLimitProvider = {
             val active = modelRouter.getActiveProfile()

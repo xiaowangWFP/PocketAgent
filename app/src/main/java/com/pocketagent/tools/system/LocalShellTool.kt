@@ -61,7 +61,7 @@ class LocalShellTool(
             }
             putJsonObject("timeoutSec") {
                 put("type", "integer")
-                put("description", "超时秒数（1~30，默认 15）")
+                put("description", "超时秒数（1~120，默认 15）")
             }
         }
         put("required", buildJsonArray { add(JsonPrimitive("command")) })
@@ -88,6 +88,11 @@ class LocalShellTool(
         val wd = args["workingDir"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
         val resolvedWd = if (wd.isEmpty()) pathValidator.sandboxRootCanonical else pathValidator.expandShortcut(wd)
         return isSandboxOnlyCommand(cmd, resolvedWd, pathValidator.sandboxRootCanonical)
+    }
+
+    override fun executionTimeoutMs(args: JsonObject, defaultTimeoutMs: Long): Long {
+        val timeoutSec = (args["timeoutSec"]?.jsonPrimitive?.intOrNull ?: 15).coerceIn(1, 120)
+        return maxOf(defaultTimeoutMs, timeoutSec * 1_000L + 10_000L)
     }
 
     override suspend fun execute(args: JsonObject, approvedSelection: Set<String>?): ToolResult =
@@ -123,7 +128,7 @@ class LocalShellTool(
                 }
             }
 
-            val timeoutSec = (args["timeoutSec"]?.jsonPrimitive?.intOrNull ?: 15).coerceIn(1, 30)
+            val timeoutSec = (args["timeoutSec"]?.jsonPrimitive?.intOrNull ?: 15).coerceIn(1, 120)
 
             var bridge: LoopbackToolBridge? = null
             try {

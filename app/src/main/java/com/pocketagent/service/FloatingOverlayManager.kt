@@ -4,14 +4,17 @@ import android.Manifest
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
+import android.content.ComponentCallbacks
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -25,6 +28,7 @@ import android.text.TextUtils
 import android.util.TypedValue
 import android.view.ActionMode
 import android.view.ContextThemeWrapper
+import android.view.Display
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.Menu
@@ -74,8 +78,33 @@ class FloatingOverlayManager(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val windowManager: WindowManager? =
         context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+    private val displayManager: DisplayManager? =
+        context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
     private val positionPrefs =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private var isDisplayObserversRegistered: Boolean = false
+    private var lastScreenMetrics: ScreenMetrics? = null
+    private var isDraggingMascot: Boolean = false
+    private var pendingReconcileRunnable: Runnable? = null
+
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+        override fun onDisplayRemoved(displayId: Int) = Unit
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId == Display.DEFAULT_DISPLAY) {
+                scheduleOverlayBoundsReconcile()
+            }
+        }
+    }
+
+    private val componentCallbacks = object : ComponentCallbacks {
+        override fun onConfigurationChanged(newConfig: Configuration) {
+            scheduleOverlayBoundsReconcile()
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun onLowMemory() = Unit
+    }
 
     private var mascotView: PixelMascotAvatarView? = null
     private var mascotParams: WindowManager.LayoutParams? = null
@@ -107,6 +136,7 @@ class FloatingOverlayManager(
 
     private var activeApprovalId: String? = null
     private var previewHideRunnable: Runnable? = null
+    private val previewPhaseRunnables = mutableListOf<Runnable>()
     private var dockAnimator: ValueAnimator? = null
     private var speechRecognizer: SpeechRecognizer? = null
 
@@ -180,7 +210,11 @@ class FloatingOverlayManager(
             if (isAppInForeground == inForeground) return@post
             isAppInForeground = inForeground
             if (inForeground) {
-                mascotView?.setSpeaking(false)
+                if (isAgentRunning) {
+                    mascotView?.setMascotState(MascotState.WORKING)
+                } else if (mascotView?.getMascotState() != MascotState.COMPLETED) {
+                    mascotView?.setMascotState(MascotState.IDLE)
+                }
                 if (previewHideRunnable == null) {
                     collapseBubble()
                 }
@@ -208,7 +242,7 @@ class FloatingOverlayManager(
                 } else {
                     clearApprovalUi()
                 }
-                mascotView?.setSpeaking(true)
+                mascotView?.setMascotState(MascotState.WORKING)
                 expandBubble(undock = true)
             } else if (persistentMode && canDrawOverlays() && windowManager != null) {
                 val idleStatus = OverlayConversationFormatter.formatIdleStatus(
@@ -223,6 +257,9 @@ class FloatingOverlayManager(
                 stopBtnView?.visibility = View.GONE
                 applyStatusText(idleStatus)
                 applyOutputText(syncedConversationText, scrollToBottom = true)
+                if (mascotView?.getMascotState() != MascotState.COMPLETED) {
+                    mascotView?.setMascotState(MascotState.IDLE)
+                }
             }
         }
     }
@@ -237,6 +274,7 @@ class FloatingOverlayManager(
                     headerLabel = "PocketAgent"
                 )
                 ensureMascotAttached()
+                mascotView?.setMascotState(if (isAgentRunning) MascotState.WORKING else MascotState.IDLE)
             } else if (!isAgentRunning) {
                 hideInternal()
             }
@@ -261,7 +299,7 @@ class FloatingOverlayManager(
                 applyStatusText(initialStatus)
                 stopBtnView?.visibility = View.VISIBLE
                 applyOutputText(syncedConversationText, scrollToBottom = true)
-                mascotView?.setSpeaking(false)
+                mascotView?.setMascotState(MascotState.WORKING)
                 return@post
             }
             if (!canDrawOverlays() || windowManager == null) return@post
@@ -271,7 +309,7 @@ class FloatingOverlayManager(
             applyStatusText(initialStatus)
             stopBtnView?.visibility = View.VISIBLE
             applyOutputText(syncedConversationText, scrollToBottom = true)
-            mascotView?.setSpeaking(true)
+            mascotView?.setMascotState(MascotState.WORKING)
             expandBubble(undock = true)
         }
     }
@@ -353,14 +391,13 @@ class FloatingOverlayManager(
         }
     }
 
-    fun onAgentRunFinished(summaryStatus: String = "已完成") {
+    fun onAgentRunFinished(summaryStatus: String = "已完成", celebrate: Boolean = true) {
         mainHandler.post {
             isAgentRunning = false
             pendingStatusText = summaryStatus
             pendingApproval = null
-            mascotView?.setSpeaking(false)
             stopBtnView?.visibility = View.GONE
-            if (persistentMode || isBubbleAttached) {
+            if (persistentMode || isBubbleAttached || isMascotAttached) {
                 headerLabelView?.text = "PocketAgent"
                 if (activeApprovalId == null) {
                     headerLabelView?.setTextColor(Color.parseColor("#B8B3A8"))
@@ -369,6 +406,11 @@ class FloatingOverlayManager(
                 applyStatusText(summaryStatus)
                 if (pendingOutputText.isBlank()) {
                     applyOutputText(syncedConversationText, scrollToBottom = true)
+                }
+                if (celebrate && isMascotAttached) {
+                    mascotView?.triggerCompletedCelebration(MascotAnimationMath.DEFAULT_CELEBRATION_DURATION_MS)
+                } else {
+                    mascotView?.setMascotState(MascotState.IDLE)
                 }
             } else {
                 hideInternal()
@@ -387,8 +429,8 @@ class FloatingOverlayManager(
                 headerLabelView?.text = "正在执行"
             }
             applyStatusText(status)
-            if (isAgentRunning && !isAppInForeground) {
-                mascotView?.setSpeaking(true)
+            if (isAgentRunning) {
+                mascotView?.setMascotState(MascotState.WORKING)
             }
         }
     }
@@ -439,21 +481,39 @@ class FloatingOverlayManager(
         mainHandler.post {
             if (!canDrawOverlays() || windowManager == null) return@post
             cancelPreviewTimer()
-            val previewMsg = "悬浮助手预览中"
+            val totalDurationMs = maxOf(durationMs, 8_200L)
+            val previewMsg = "差分预览：待机眨眼 → 翻书记录 → 完成笑脸"
             ensureViewsCreated(previewMsg, headerLabel = "PocketAgent")
             ensureMascotAttached()
             headerLabelView?.text = "PocketAgent"
-            applyStatusText(previewMsg)
+            applyStatusText("① 常态挂机：自然眨眼中…")
             stopBtnView?.visibility = if (isAgentRunning) View.VISIBLE else View.GONE
-            outputTextView?.text = "侧拉图标贴边可露出半个头像，轻点恢复；支持直接打字或语音发送指令，并在此实时查看输出。"
+            outputTextView?.text = "空闲时小猫会自然眨眼；执行任务时左下角出现书本与小笔持续书写；任务完成会切到笑眼上下晃动约 2 秒后恢复常态。"
             outputScrollView?.visibility = View.VISIBLE
             syncBubbleHeightLayout()
-            mascotView?.setSpeaking(true)
+            mascotView?.setMascotState(MascotState.IDLE)
             expandBubble(undock = true)
+
+            val workingPhase = Runnable {
+                if (previewHideRunnable == null || isAgentRunning) return@Runnable
+                applyStatusText("② 任务执行中：左下角书本 + 小笔书写")
+                mascotView?.setMascotState(MascotState.WORKING)
+            }
+            val celebratePhase = Runnable {
+                if (previewHideRunnable == null || isAgentRunning) return@Runnable
+                applyStatusText("③ 任务完成！开心上下晃笑一笑（~2 秒）")
+                mascotView?.triggerCompletedCelebration(MascotAnimationMath.DEFAULT_CELEBRATION_DURATION_MS)
+            }
+            previewPhaseRunnables.add(workingPhase)
+            previewPhaseRunnables.add(celebratePhase)
+            mainHandler.postDelayed(workingPhase, 1_800L)
+            mainHandler.postDelayed(celebratePhase, 5_000L)
+
             val runnable = Runnable {
                 previewHideRunnable = null
+                previewPhaseRunnables.clear()
                 if (persistentMode || isAgentRunning) {
-                    mascotView?.setSpeaking(isAgentRunning && !isAppInForeground)
+                    mascotView?.setMascotState(if (isAgentRunning) MascotState.WORKING else MascotState.IDLE)
                     if (!isAgentRunning) {
                         val idleStatus = OverlayConversationFormatter.formatIdleStatus(
                             syncedConversationTitle,
@@ -470,7 +530,7 @@ class FloatingOverlayManager(
                 }
             }
             previewHideRunnable = runnable
-            mainHandler.postDelayed(runnable, durationMs)
+            mainHandler.postDelayed(runnable, totalDurationMs)
         }
     }
 
@@ -489,7 +549,7 @@ class FloatingOverlayManager(
     private fun readScreenMetrics(): ScreenMetrics {
         val edgePad = dp(8)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && windowManager != null) {
-            val metrics = windowManager.currentWindowMetrics
+            val metrics = windowManager.maximumWindowMetrics
             val bounds = metrics.bounds
             val insets = metrics.windowInsets.getInsetsIgnoringVisibility(
                 WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
@@ -587,6 +647,80 @@ class FloatingOverlayManager(
         }
     }
 
+    private fun registerDisplayObservers() {
+        if (isDisplayObserversRegistered) return
+        isDisplayObserversRegistered = true
+        runCatching { displayManager?.registerDisplayListener(displayListener, mainHandler) }
+        runCatching { context.registerComponentCallbacks(componentCallbacks) }
+    }
+
+    private fun unregisterDisplayObservers() {
+        if (!isDisplayObserversRegistered) return
+        isDisplayObserversRegistered = false
+        runCatching { displayManager?.unregisterDisplayListener(displayListener) }
+        runCatching { context.unregisterComponentCallbacks(componentCallbacks) }
+    }
+
+    private fun scheduleOverlayBoundsReconcile() {
+        mainHandler.post { reconcileOverlayBounds() }
+        pendingReconcileRunnable?.let { mainHandler.removeCallbacks(it) }
+        val runnable = Runnable {
+            pendingReconcileRunnable = null
+            reconcileOverlayBounds()
+        }
+        pendingReconcileRunnable = runnable
+        mainHandler.postDelayed(runnable, 180L)
+    }
+
+    private fun reconcileOverlayBounds() {
+        val mascot = mascotView ?: return
+        val mLp = mascotParams ?: return
+        if (!isMascotAttached || isDraggingMascot || isResizingBubble) return
+        val newMetrics = readScreenMetrics()
+        val prevMetrics = lastScreenMetrics
+        val metricsChanged = prevMetrics != null && prevMetrics != newMetrics
+        if (!metricsChanged && dockAnimator?.isRunning == true) return
+        val oldMetrics = prevMetrics ?: newMetrics
+        val mascotSize = dp(MASCOT_SIZE_DP)
+        val (targetX, targetY) = OverlayPositionCalculator.repositionMascotForScreenChange(
+            currentX = mLp.x,
+            currentY = mLp.y,
+            isDocked = isDocked,
+            mascotSize = mascotSize,
+            oldScreenW = oldMetrics.screenW,
+            oldScreenH = oldMetrics.screenH,
+            oldSafeLeft = oldMetrics.safeLeft,
+            oldSafeTop = oldMetrics.safeTop,
+            oldSafeRight = oldMetrics.safeRight,
+            oldSafeBottom = oldMetrics.safeBottom,
+            newScreenW = newMetrics.screenW,
+            newScreenH = newMetrics.screenH,
+            newSafeLeft = newMetrics.safeLeft,
+            newSafeTop = newMetrics.safeTop,
+            newSafeRight = newMetrics.safeRight,
+            newSafeBottom = newMetrics.safeBottom
+        )
+        lastScreenMetrics = newMetrics
+        if (metricsChanged) {
+            dockAnimator?.cancel()
+            dismissSelectionPopup()
+        }
+        if (mLp.x != targetX || mLp.y != targetY) {
+            mLp.x = targetX
+            mLp.y = targetY
+            runCatching { windowManager?.updateViewLayout(mascot, mLp) }
+        }
+        savedMascotX = if (isDocked) {
+            (newMetrics.screenW - newMetrics.safeRight - mascotSize).coerceAtLeast(newMetrics.safeLeft)
+        } else {
+            targetX
+        }
+        savedMascotY = targetY
+        if (isBubbleAttached) {
+            repositionBubble(keepCurrentTop = false)
+        }
+    }
+
     private fun ensureMascotAttached() {
         val mascot = mascotView ?: return
         val lp = mascotParams ?: return
@@ -597,11 +731,13 @@ class FloatingOverlayManager(
         lp.y = y
         savedMascotX = x
         savedMascotY = y
+        lastScreenMetrics = m
         isDocked = false
         mascot.alpha = 1f
         runCatching {
             windowManager?.addView(mascot, lp)
             isMascotAttached = true
+            registerDisplayObservers()
         }
     }
 
@@ -675,6 +811,7 @@ class FloatingOverlayManager(
             isDocked = false
             mascot.alpha = 1f
             val m = readScreenMetrics()
+            lastScreenMetrics = m
             val (ux, uy) = resolveInitialMascotPosition(m, dp(MASCOT_SIZE_DP))
             mLp.x = ux
             mLp.y = uy
@@ -764,6 +901,8 @@ class FloatingOverlayManager(
     private fun cancelPreviewTimer() {
         previewHideRunnable?.let { mainHandler.removeCallbacks(it) }
         previewHideRunnable = null
+        previewPhaseRunnables.forEach { mainHandler.removeCallbacks(it) }
+        previewPhaseRunnables.clear()
     }
 
     private fun setWindowFocusable(focusable: Boolean, focusInput: Boolean = focusable) {
@@ -1138,6 +1277,7 @@ class FloatingOverlayManager(
         isDocked = true
         mascot.alpha = 0.78f
         val m = readScreenMetrics()
+        lastScreenMetrics = m
         val mascotSize = dp(MASCOT_SIZE_DP)
         val (safeX, safeY) = OverlayPositionCalculator.clampMascotPosition(
             x = mLp.x,
@@ -1298,6 +1438,9 @@ class FloatingOverlayManager(
     }
 
     private fun hideInternal() {
+        pendingReconcileRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingReconcileRunnable = null
+        unregisterDisplayObservers()
         activeActionMode?.finish()
         activeActionMode = null
         dismissSelectionPopup()
@@ -1307,6 +1450,7 @@ class FloatingOverlayManager(
         runCatching { speechRecognizer?.cancel() }
         runCatching { speechRecognizer?.destroy() }
         speechRecognizer = null
+        mascotView?.onConfigChangedCallback = null
         mascotView?.stopAnimation()
 
         bubbleContainer?.let { bubble ->
@@ -1347,6 +1491,8 @@ class FloatingOverlayManager(
         activeApprovalId = null
         isDocked = false
         isResizingBubble = false
+        isDraggingMascot = false
+        lastScreenMetrics = null
     }
 
     private class OverlayBubbleFrameLayout(
@@ -1784,7 +1930,14 @@ class FloatingOverlayManager(
         }
         bubble.addView(resizeHandle)
 
-        val mascot = PixelMascotAvatarView(context)
+        val mascot = PixelMascotAvatarView(context).apply {
+            setMascotState(if (isAgentRunning) MascotState.WORKING else MascotState.IDLE)
+            onConfigChangedCallback = { scheduleOverlayBoundsReconcile() }
+            setOnApplyWindowInsetsListener { v, insets ->
+                scheduleOverlayBoundsReconcile()
+                v.onApplyWindowInsets(insets)
+            }
+        }
 
         val winType = overlayWindowType()
         val mLp = WindowManager.LayoutParams(
@@ -1824,6 +1977,7 @@ class FloatingOverlayManager(
                 val dockedX = OverlayPositionCalculator.dockedMascotX(m.screenW, mascotSize)
                 when (event.action) {
                     MotionEvent.ACTION_DOWN -> {
+                        isDraggingMascot = true
                         setWindowFocusable(false)
                         dockAnimator?.cancel()
                         initialX = lp.x
@@ -1861,6 +2015,8 @@ class FloatingOverlayManager(
                         return true
                     }
                     MotionEvent.ACTION_UP -> {
+                        isDraggingMascot = false
+                        lastScreenMetrics = m
                         if (!moved) {
                             if (isDocked) {
                                 expandBubble(undock = true)
@@ -1901,6 +2057,11 @@ class FloatingOverlayManager(
                                 }
                             }
                         }
+                        return true
+                    }
+                    MotionEvent.ACTION_CANCEL -> {
+                        isDraggingMascot = false
+                        reconcileOverlayBounds()
                         return true
                     }
                     else -> return false
@@ -1961,6 +2122,7 @@ class FloatingOverlayManager(
                     }
                     MotionEvent.ACTION_UP -> {
                         if (moved) {
+                            lastScreenMetrics = m
                             saveMascotPosition(mLpRef.x, mLpRef.y)
                         }
                         return true

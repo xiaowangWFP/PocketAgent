@@ -670,34 +670,46 @@ class OpenAiCompatibleProvider(
         buildJsonObject {
             if (!useNativeTools && msg.role == "tool") {
                 put("role", "user")
-                put("content", "[工具结果 ${msg.toolName ?: ""}] ${msg.content}")
+                put("content", "[工具结果 ${msg.toolName ?: ""}] ${msg.content.ifBlank { "(无输出)" }}")
                 return@buildJsonObject
             }
             put("role", msg.role)
-            if (msg.role == "assistant" && !msg.toolCalls.isNullOrEmpty() && useNativeTools) {
-                if (msg.content.isEmpty()) {
-                    put("content", kotlinx.serialization.json.JsonNull)
-                } else {
-                    put("content", msg.content)
-                }
-                put(
-                    "tool_calls",
-                    buildJsonArray {
-                        for (tc in msg.toolCalls) {
-                            add(buildJsonObject {
-                                put("id", tc.id)
-                                put("type", "function")
-                                put(
-                                    "function",
-                                    buildJsonObject {
-                                        put("name", tc.name)
-                                        put("arguments", tc.argumentsJson)
-                                    }
-                                )
-                            })
-                        }
+            if (msg.role == "assistant" && !msg.toolCalls.isNullOrEmpty()) {
+                if (useNativeTools) {
+                    if (msg.content.isEmpty()) {
+                        put("content", kotlinx.serialization.json.JsonNull)
+                    } else {
+                        put("content", msg.content)
                     }
-                )
+                    put(
+                        "tool_calls",
+                        buildJsonArray {
+                            for (tc in msg.toolCalls) {
+                                add(buildJsonObject {
+                                    put("id", tc.id)
+                                    put("type", "function")
+                                    put(
+                                        "function",
+                                        buildJsonObject {
+                                            put("name", tc.name)
+                                            put("arguments", tc.argumentsJson)
+                                        }
+                                    )
+                                })
+                            }
+                        }
+                    )
+                } else {
+                    val callsSummary = msg.toolCalls.joinToString("; ") { tc ->
+                        "${tc.name}(${tc.argumentsJson.trim().take(200)})"
+                    }
+                    val serialized = if (msg.content.isNotBlank()) {
+                        "${msg.content}\n[已调用工具：$callsSummary]"
+                    } else {
+                        "[已调用工具：$callsSummary]"
+                    }
+                    put("content", serialized)
+                }
             } else if (msg.role == "user" && !msg.imageBase64List.isNullOrEmpty()) {
                 put(
                     "content",
@@ -722,7 +734,12 @@ class OpenAiCompatibleProvider(
                     }
                 )
             } else {
-                put("content", msg.content)
+                val safeContent = if (msg.content.isEmpty() && msg.role != "system") {
+                    if (msg.role == "tool") "(无输出)" else "（空）"
+                } else {
+                    msg.content
+                }
+                put("content", safeContent)
                 if (msg.role == "tool" && !msg.toolCallId.isNullOrBlank()) {
                     put("tool_call_id", msg.toolCallId)
                     if (!msg.toolName.isNullOrBlank()) {

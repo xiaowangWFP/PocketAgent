@@ -28,6 +28,8 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -91,12 +93,15 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -112,6 +117,7 @@ import com.pocketagent.tools.system.TaskPlanPayload
 import com.pocketagent.ui.browser.MiniBrowserOverlay
 import com.pocketagent.ui.common.MarkdownText
 import com.pocketagent.ui.common.ModelPickerDialog
+import com.pocketagent.ui.common.PocketCatLogo
 import com.pocketagent.ui.theme.AppIcons
 import com.pocketagent.ui.theme.PocketTheme
 import kotlinx.coroutines.Dispatchers
@@ -537,6 +543,15 @@ fun ChatScreen(
                                         autoFollowBottom = true
                                         viewModel.sendMessage(precedingUserText)
                                     }
+                                } else null,
+                                onContinue = if (!state.isRunning &&
+                                    idx == state.messages.lastIndex &&
+                                    msg.uiMeta["stopReason"] in setOf("MAX_STEPS", "LOOP_BREAKER")
+                                ) {
+                                    {
+                                        autoFollowBottom = true
+                                        viewModel.sendMessage("请基于上面的进度继续完成任务。")
+                                    }
                                 } else null
                             )
                         }
@@ -863,15 +878,21 @@ private fun EmptyChatWelcome(
             .padding(horizontal = 24.dp),
         contentAlignment = Alignment.Center
     ) {
-        Text(
-            text = greeting,
-            fontFamily = FontFamily.Serif,
-            fontSize = 26.sp,
-            fontWeight = FontWeight.Medium,
-            lineHeight = 35.sp,
-            color = colors.text,
-            textAlign = TextAlign.Center
-        )
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            PocketCatLogo(size = 52.dp)
+            Text(
+                text = greeting,
+                fontFamily = FontFamily.Serif,
+                fontSize = 26.sp,
+                fontWeight = FontWeight.Medium,
+                lineHeight = 35.sp,
+                color = colors.text,
+                textAlign = TextAlign.Center
+            )
+        }
     }
 }
 
@@ -1474,7 +1495,8 @@ private fun AssistantBlock(
     onShareFile: (String) -> Unit,
     onOpenBrowserUrl: (String) -> Unit,
     onToggleSpeak: () -> Unit,
-    onRetry: (() -> Unit)?
+    onRetry: (() -> Unit)?,
+    onContinue: (() -> Unit)? = null
 ) {
     val colors = PocketTheme.colors
     val clipboard = LocalClipboardManager.current
@@ -1571,6 +1593,46 @@ private fun AssistantBlock(
             }
         }
 
+        // Graceful stop status & continue pill
+        val stopReason = msg.uiMeta["stopReason"]
+        if (!msg.isStreaming && (stopReason == "MAX_STEPS" || stopReason == "LOOP_BREAKER")) {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(9.dp))
+                    .border(1.dp, colors.border, RoundedCornerShape(9.dp))
+                    .background(colors.surface)
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = if (stopReason == "MAX_STEPS") {
+                        "已达本轮步数上限，进度已保留"
+                    } else {
+                        "已自动暂停防循环，进度已保留"
+                    },
+                    fontSize = 11.5.sp,
+                    color = colors.text2
+                )
+                if (onContinue != null) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(colors.accentSoft)
+                            .clickable(onClick = onContinue)
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                    ) {
+                        Text(
+                            text = "继续执行",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = colors.accentStrong
+                        )
+                    }
+                }
+            }
+        }
+
         // Streaming indicator
         if (msg.isStreaming) {
             Row(
@@ -1656,22 +1718,62 @@ private fun AssistantBlock(
             val usageCalls = msg.uiMeta["usageCalls"]?.toIntOrNull() ?: 1
             val usageCacheHit = msg.uiMeta["usageCacheHitTokens"]?.toIntOrNull() ?: -1
             val usageCacheMiss = msg.uiMeta["usageCacheMissTokens"]?.toIntOrNull() ?: -1
-            if (usagePrompt > 0) {
+            val usageText = if (usagePrompt > 0) {
                 val cacheTotal = if (usageCacheHit >= 0) {
                     if (usageCacheMiss >= 0) usageCacheHit + usageCacheMiss else usagePrompt
                 } else 0
                 val callsSuffix = if (usageCalls > 1) " · ${usageCalls}次" else ""
-                val usageText = if (usageCacheHit >= 0 && cacheTotal > 0) {
+                if (usageCacheHit >= 0 && cacheTotal > 0) {
                     val pct = ((usageCacheHit * 100.0) / cacheTotal).toInt().coerceIn(0, 100)
                     "输入 ${formatCompactTokens(usagePrompt)} · 缓存命中 $pct% (${formatCompactTokens(usageCacheHit)}/${formatCompactTokens(cacheTotal)}) · 输出 ${formatCompactTokens(usageCompletion)}$callsSuffix"
                 } else {
                     "输入 ${formatCompactTokens(usagePrompt)} · 输出 ${formatCompactTokens(usageCompletion)}$callsSuffix"
                 }
-                Text(
-                    text = usageText,
-                    fontSize = 11.sp,
-                    color = colors.text3
-                )
+            } else {
+                null
+            }
+            val modelName = msg.uiMeta["modelName"]?.trim()?.takeIf { it.isNotEmpty() }
+            val rawEffort = msg.uiMeta["reasoningEffort"]?.trim()?.lowercase()
+            val modelTagText = formatMessageModelTag(modelName, rawEffort)
+            if (usageText != null || modelTagText != null) {
+                @OptIn(ExperimentalLayoutApi::class)
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    if (usageText != null) {
+                        Text(
+                            text = usageText,
+                            fontSize = 11.sp,
+                            color = colors.text3,
+                            modifier = Modifier.align(Alignment.CenterVertically)
+                        )
+                    }
+                    if (modelTagText != null && modelName != null) {
+                        val thinkLabel = formatReasoningEffortLabel(rawEffort)
+                        val thinkTint = reasoningTintColor(rawEffort.orEmpty(), colors.isDark)
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.CenterVertically)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(colors.surface2)
+                                .border(0.8.dp, colors.borderSoft, RoundedCornerShape(6.dp))
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = buildAnnotatedString {
+                                    withStyle(SpanStyle(color = colors.text3)) { append("使用了 ") }
+                                    withStyle(SpanStyle(color = colors.text2, fontWeight = FontWeight.Medium)) { append(modelName) }
+                                    withStyle(SpanStyle(color = colors.text3)) { append(" 模型，思考强度 ") }
+                                    withStyle(SpanStyle(color = thinkTint, fontWeight = FontWeight.Medium)) { append(thinkLabel) }
+                                },
+                                fontSize = 10.5.sp,
+                                lineHeight = 14.sp
+                            )
+                        }
+                    }
+                }
             }
         }
     }

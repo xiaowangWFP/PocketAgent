@@ -339,4 +339,165 @@ class OverlayPositionCalculatorTest {
         )
         assertEquals(screenW - safeRight - 260, rightX)
     }
+
+    @Test
+    fun repositionMascot_dockedInLandscapeThenExitedToPortrait_staysDockedOnPortraitRightEdge() {
+        val landW = 2400
+        val landH = 1080
+        val landSafeLeft = 96
+        val landSafeTop = 24
+        val landSafeRight = 24
+        val landSafeBottom = 72
+        val dockedLandX = OverlayPositionCalculator.dockedMascotX(landW, mascotSize)
+        val landY = 480
+
+        val (portX, portY) = OverlayPositionCalculator.repositionMascotForScreenChange(
+            currentX = dockedLandX,
+            currentY = landY,
+            isDocked = true,
+            mascotSize = mascotSize,
+            oldScreenW = landW,
+            oldScreenH = landH,
+            oldSafeLeft = landSafeLeft,
+            oldSafeTop = landSafeTop,
+            oldSafeRight = landSafeRight,
+            oldSafeBottom = landSafeBottom,
+            newScreenW = screenW,
+            newScreenH = screenH,
+            newSafeLeft = safeLeft,
+            newSafeTop = safeTop,
+            newSafeRight = safeRight,
+            newSafeBottom = safeBottom
+        )
+
+        assertEquals(OverlayPositionCalculator.dockedMascotX(screenW, mascotSize), portX)
+        assertTrue(portY in safeTop..(screenH - safeBottom - mascotSize))
+
+        val (idempotentX, idempotentY) = OverlayPositionCalculator.repositionMascotForScreenChange(
+            currentX = portX,
+            currentY = portY,
+            isDocked = true,
+            mascotSize = mascotSize,
+            oldScreenW = screenW,
+            oldScreenH = screenH,
+            oldSafeLeft = safeLeft,
+            oldSafeTop = safeTop,
+            oldSafeRight = safeRight,
+            oldSafeBottom = safeBottom,
+            newScreenW = screenW,
+            newScreenH = screenH,
+            newSafeLeft = safeLeft,
+            newSafeTop = safeTop,
+            newSafeRight = safeRight,
+            newSafeBottom = safeBottom
+        )
+        assertEquals(portX, idempotentX)
+        assertEquals(portY, idempotentY)
+    }
+
+    @Test
+    fun repositionMascot_dockedRoundTripPortraitLandscapePortrait_keepsDockedAndRestoresY() {
+        val landW = 2400
+        val landH = 1080
+        val landSafeLeft = 96
+        val landSafeTop = 24
+        val landSafeRight = 24
+        val landSafeBottom = 72
+        val originalPortX = OverlayPositionCalculator.dockedMascotX(screenW, mascotSize)
+        val originalPortY = 1092
+
+        val (landX, landY) = OverlayPositionCalculator.repositionMascotForScreenChange(
+            currentX = originalPortX,
+            currentY = originalPortY,
+            isDocked = true,
+            mascotSize = mascotSize,
+            oldScreenW = screenW,
+            oldScreenH = screenH,
+            oldSafeLeft = safeLeft,
+            oldSafeTop = safeTop,
+            oldSafeRight = safeRight,
+            oldSafeBottom = safeBottom,
+            newScreenW = landW,
+            newScreenH = landH,
+            newSafeLeft = landSafeLeft,
+            newSafeTop = landSafeTop,
+            newSafeRight = landSafeRight,
+            newSafeBottom = landSafeBottom
+        )
+        assertEquals(OverlayPositionCalculator.dockedMascotX(landW, mascotSize), landX)
+        assertTrue(landY in landSafeTop..(landH - landSafeBottom - mascotSize))
+
+        val (backPortX, backPortY) = OverlayPositionCalculator.repositionMascotForScreenChange(
+            currentX = landX,
+            currentY = landY,
+            isDocked = true,
+            mascotSize = mascotSize,
+            oldScreenW = landW,
+            oldScreenH = landH,
+            oldSafeLeft = landSafeLeft,
+            oldSafeTop = landSafeTop,
+            oldSafeRight = landSafeRight,
+            oldSafeBottom = landSafeBottom,
+            newScreenW = screenW,
+            newScreenH = screenH,
+            newSafeLeft = safeLeft,
+            newSafeTop = safeTop,
+            newSafeRight = safeRight,
+            newSafeBottom = safeBottom
+        )
+        assertEquals(originalPortX, backPortX)
+        assertTrue(kotlin.math.abs(backPortY - originalPortY) <= 4)
+    }
+
+    @Test
+    fun repositionMascot_undockedNearEdges_clampsInsideNewSafeBounds() {
+        val landW = 2400
+        val landH = 1080
+        val landSafeLeft = 96
+        val landSafeTop = 24
+        val landSafeRight = 24
+        val landSafeBottom = 72
+
+        val (portX, portY) = OverlayPositionCalculator.repositionMascotForScreenChange(
+            currentX = landW - landSafeRight - mascotSize,
+            currentY = 400,
+            isDocked = false,
+            mascotSize = mascotSize,
+            oldScreenW = landW,
+            oldScreenH = landH,
+            oldSafeLeft = landSafeLeft,
+            oldSafeTop = landSafeTop,
+            oldSafeRight = landSafeRight,
+            oldSafeBottom = landSafeBottom,
+            newScreenW = screenW,
+            newScreenH = screenH,
+            newSafeLeft = safeLeft,
+            newSafeTop = safeTop,
+            newSafeRight = safeRight,
+            newSafeBottom = safeBottom
+        )
+        assertEquals(screenW - safeRight - mascotSize, portX)
+        assertTrue(portY in safeTop..(screenH - safeBottom - mascotSize))
+
+        val (landX, landY) = OverlayPositionCalculator.repositionMascotForScreenChange(
+            currentX = 500,
+            currentY = screenH - safeBottom - mascotSize,
+            isDocked = false,
+            mascotSize = mascotSize,
+            oldScreenW = screenW,
+            oldScreenH = screenH,
+            oldSafeLeft = safeLeft,
+            oldSafeTop = safeTop,
+            oldSafeRight = safeRight,
+            oldSafeBottom = safeBottom,
+            newScreenW = landW,
+            newScreenH = landH,
+            newSafeLeft = landSafeLeft,
+            newSafeTop = landSafeTop,
+            newSafeRight = landSafeRight,
+            newSafeBottom = landSafeBottom
+        )
+        assertTrue(landX in landSafeLeft..(landW - landSafeRight - mascotSize))
+        assertEquals(landH - landSafeBottom - mascotSize, landY)
+    }
 }

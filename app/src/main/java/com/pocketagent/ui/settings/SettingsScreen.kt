@@ -105,6 +105,7 @@ import com.pocketagent.data.worker.ScreenshotIndexWorker
 import com.pocketagent.di.AppContainer
 import com.pocketagent.service.NotificationInboxStore
 import com.pocketagent.tools.phoneuse.AgentAccessibilityService
+import com.pocketagent.tools.system.ShizukuStatus
 import com.pocketagent.ui.common.ModelPickerDialog
 import com.pocketagent.ui.common.PocketSegmentedControl
 import com.pocketagent.ui.common.PocketSwitch
@@ -113,6 +114,7 @@ import com.pocketagent.ui.theme.AppIcons
 import com.pocketagent.ui.theme.PocketTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import java.io.File
 import java.util.Locale
 import java.util.UUID
 
@@ -155,12 +157,14 @@ fun SettingsScreen(
     var expandMaxSteps by remember { mutableStateOf(false) }
     var expandSystemPrompt by remember { mutableStateOf(false) }
     var expandPhoneUseDetails by remember { mutableStateOf(false) }
+    var expandShizukuDetails by remember { mutableStateOf(false) }
     var expandOcrDetails by remember { mutableStateOf(false) }
     var expandPrivacyDirs by remember { mutableStateOf(false) }
     var expandExecutionMode by remember { mutableStateOf(false) }
     var expandSystemPermissions by remember { mutableStateOf(false) }
 
     val a11yConnected by AgentAccessibilityService.serviceState.collectAsStateWithLifecycle()
+    val shizukuState by container.shizukuManager.state.collectAsStateWithLifecycle()
     var canDrawOverlays by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
 
     val installedLocalModels by container.localModelManager.installedModels.collectAsStateWithLifecycle()
@@ -292,6 +296,7 @@ fun SettingsScreen(
                 hasDndAccess = hasDndAccessFn()
                 ignoringBattery = ignoringBatteryFn()
                 hasNotifListenerAccess = NotificationInboxStore.isListenerEnabled(context)
+                container.shizukuManager.refreshStatus()
                 container.localModelManager.syncActiveSystemDownloads()
             }
         }
@@ -777,6 +782,12 @@ fun SettingsScreen(
                                     )
                                 }
                             }
+                            Text(
+                                text = "到达上限时，若任务正顺利推进会自动宽限最多 3 步完成收尾；若受阻则自动停下汇报原因并保留全部进度。",
+                                fontSize = 11.5.sp,
+                                color = colors.text3,
+                                lineHeight = 16.sp
+                            )
                         }
                     }
 
@@ -809,6 +820,7 @@ fun SettingsScreen(
                             memories,
                             settings.phoneUseEnabled,
                             a11yConnected,
+                            shizukuState,
                             settings.useDefaultSystemPrompt,
                             customPromptDraft
                         ) {
@@ -818,7 +830,8 @@ fun SettingsScreen(
                                 phoneUseEnabled = settings.phoneUseEnabled,
                                 accessibilityConnected = a11yConnected,
                                 useDefaultPrompt = settings.useDefaultSystemPrompt,
-                                customPrompt = customPromptDraft
+                                customPrompt = customPromptDraft,
+                                shizukuActive = container.shizukuManager.isActiveAndReady()
                             )
                         }
                         val estTokens = container.contextTrimmer.estimateTokens(effectivePrompt)
@@ -886,7 +899,8 @@ fun SettingsScreen(
                                             hasAllFilesAccess = hasAllFilesAccess,
                                             memories = memories,
                                             phoneUseEnabled = settings.phoneUseEnabled,
-                                            accessibilityConnected = a11yConnected
+                                            accessibilityConnected = a11yConnected,
+                                            shizukuActive = container.shizukuManager.isActiveAndReady()
                                         )
                                         customPromptDraft = defaultText
                                         scope.launch {
@@ -1400,6 +1414,156 @@ fun SettingsScreen(
                                         modifier = Modifier.size(28.dp)
                                     ) { Icon(Icons.Rounded.Delete, contentDescription = "移除", tint = colors.text3, modifier = Modifier.size(15.dp)) }
                                 }
+                            }
+                        }
+                    }
+
+                    RowDivider()
+
+                    // Shizuku 增强终端
+                    SettingsRow(
+                        icon = AppIcons.Sliders,
+                        label = "Shizuku 增强终端",
+                        accentIcon = settings.shizukuEnabled && shizukuState.status == ShizukuStatus.READY,
+                        subtitle = if (!settings.shizukuEnabled) {
+                            "已关闭"
+                        } else {
+                            when (shizukuState.status) {
+                                ShizukuStatus.READY -> {
+                                    val roleLabel = if (shizukuState.uid == 0) "Root (UID 0)"
+                                    else "ADB Shell (UID ${shizukuState.uid ?: 2000})"
+                                    "已连接 · $roleLabel"
+                                }
+                                ShizukuStatus.UNAUTHORIZED -> "已运行 · 待授权"
+                                ShizukuStatus.NOT_RUNNING -> "服务未启动"
+                                ShizukuStatus.NOT_INSTALLED -> "未安装 Shizuku"
+                            }
+                        },
+                        onClick = { expandShizukuDetails = !expandShizukuDetails },
+                        trailing = {
+                            PocketSwitch(
+                                checked = settings.shizukuEnabled,
+                                onCheckedChange = { enabled ->
+                                    if (enabled) {
+                                        scope.launch { container.settingsPrefs.setShizukuEnabled(true) }
+                                        container.shizukuManager.setEnabled(true)
+                                        container.shizukuManager.refreshStatus()
+                                        when (container.shizukuManager.state.value.status) {
+                                            ShizukuStatus.READY -> {
+                                                statusMessage = "已开启 Shizuku 增强终端。"
+                                            }
+                                            ShizukuStatus.UNAUTHORIZED -> {
+                                                container.shizukuManager.requestPermission()
+                                                expandShizukuDetails = true
+                                                statusMessage = "正在请求 Shizuku 授权…"
+                                            }
+                                            ShizukuStatus.NOT_RUNNING -> {
+                                                expandShizukuDetails = true
+                                                statusMessage = "Shizuku 服务未启动，请先在 Shizuku 中启动。"
+                                            }
+                                            ShizukuStatus.NOT_INSTALLED -> {
+                                                expandShizukuDetails = true
+                                                statusMessage = "未检测到 Shizuku（或 Sui），请先安装并启动。"
+                                            }
+                                        }
+                                    } else {
+                                        scope.launch { container.settingsPrefs.setShizukuEnabled(false) }
+                                        container.shizukuManager.setEnabled(false)
+                                        statusMessage = "已关闭 Shizuku 增强终端（恢复普通本地终端）。"
+                                    }
+                                }
+                            )
+                        }
+                    )
+                    AnimatedVisibility(visible = expandShizukuDetails) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(colors.bg.copy(alpha = 0.55f))
+                                .padding(horizontal = 13.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            when (shizukuState.status) {
+                                ShizukuStatus.READY -> {
+                                    Text(
+                                        text = "Shizuku 已连接，local_shell 将自动以特权模式执行系统命令。",
+                                        fontSize = 12.sp,
+                                        color = colors.success
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        SmallAccentButton("测试连接") {
+                                            scope.launch {
+                                                val res = container.shizukuManager.executeShell("id", File("/"), 5)
+                                                statusMessage = if (res.exitCode == 0) {
+                                                    "Shizuku 连接正常：${res.output.ifBlank { "(ok)" }}"
+                                                } else {
+                                                    "Shizuku 测试失败（exit=${res.exitCode}）：${res.output}"
+                                                }
+                                            }
+                                        }
+                                        OutlinedButton(
+                                            onClick = { container.shizukuManager.refreshStatus() },
+                                            shape = RoundedCornerShape(10.dp),
+                                            border = BorderStroke(1.dp, colors.border)
+                                        ) { Text("刷新状态", fontSize = 12.sp, color = colors.text) }
+                                    }
+                                }
+                                ShizukuStatus.UNAUTHORIZED -> {
+                                    Text(
+                                        text = "Shizuku 服务正在运行，需要授予 PocketAgent 使用权限。",
+                                        fontSize = 12.sp,
+                                        color = colors.text2
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        SmallAccentButton("立即授权") {
+                                            val ok = container.shizukuManager.requestPermission()
+                                            if (!ok) statusMessage = "发起 Shizuku 授权失败，请重试。"
+                                        }
+                                        OutlinedButton(
+                                            onClick = { container.shizukuManager.refreshStatus() },
+                                            shape = RoundedCornerShape(10.dp),
+                                            border = BorderStroke(1.dp, colors.border)
+                                        ) { Text("刷新状态", fontSize = 12.sp, color = colors.text) }
+                                    }
+                                }
+                                ShizukuStatus.NOT_RUNNING -> {
+                                    Text(
+                                        text = "已安装 Shizuku，但后台服务尚未启动。请先在 Shizuku 中通过无线调试或电脑 ADB 启动。",
+                                        fontSize = 12.sp,
+                                        color = colors.text2
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        SmallAccentButton("打开 Shizuku") {
+                                            if (!container.shizukuManager.openShizukuApp()) {
+                                                statusMessage = "无法打开 Shizuku 应用。"
+                                            }
+                                        }
+                                        OutlinedButton(
+                                            onClick = { container.shizukuManager.refreshStatus() },
+                                            shape = RoundedCornerShape(10.dp),
+                                            border = BorderStroke(1.dp, colors.border)
+                                        ) { Text("刷新状态", fontSize = 12.sp, color = colors.text) }
+                                    }
+                                }
+                                ShizukuStatus.NOT_INSTALLED -> {
+                                    Text(
+                                        text = "未检测到 Shizuku（或 Sui），请先安装并启动 Shizuku 后刷新状态。",
+                                        fontSize = 12.sp,
+                                        color = colors.text2
+                                    )
+                                    OutlinedButton(
+                                        onClick = { container.shizukuManager.refreshStatus() },
+                                        shape = RoundedCornerShape(10.dp),
+                                        border = BorderStroke(1.dp, colors.border)
+                                    ) { Text("刷新状态", fontSize = 12.sp, color = colors.text) }
+                                }
+                            }
+                            if (!shizukuState.lastError.isNullOrBlank()) {
+                                Text(
+                                    text = "最近错误：${shizukuState.lastError}",
+                                    fontSize = 11.sp,
+                                    color = colors.danger
+                                )
                             }
                         }
                     }

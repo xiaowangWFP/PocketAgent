@@ -22,6 +22,7 @@ import com.pocketagent.core.agent.AgentRuntime
 import com.pocketagent.core.agent.ExecutionMode
 import com.pocketagent.core.agent.SafetyGuard
 import com.pocketagent.core.llm.ModelCapabilityCatalog
+import com.pocketagent.core.llm.displayModelName
 import com.pocketagent.data.db.ChatMessageEntity
 import com.pocketagent.data.db.ChatSessionEntity
 import com.pocketagent.data.prefs.AppSettingsPrefs
@@ -100,7 +101,8 @@ class ScheduledTaskWorker(
             customPrompt = settings.customSystemPrompt,
             enabledSkills = container.pluginManager.enabledSkills(),
             executionMode = execMode,
-            sandboxPath = container.pathValidator.sandboxRootCanonical
+            sandboxPath = container.pathValidator.sandboxRootCanonical,
+            shizukuActive = container.shizukuManager.isActiveAndReady()
         ) + "\n\n（当前为后台定时任务模式：$bgModeLabel，并输出简洁中文摘要。）"
 
         val bgRuntime = AgentRuntime(
@@ -123,8 +125,8 @@ class ScheduledTaskWorker(
                         tool.name != "scheduled_task"
                 }
             },
-            reasoningEffortProvider = {
-                val resolved = container.modelRouter.resolveCapabilities(profile)
+            reasoningEffortProvider = { runProfile ->
+                val resolved = container.modelRouter.resolveCapabilities(runProfile)
                 ModelCapabilityCatalog.resolveEffectiveReasoningEffort(
                     requested = settings.reasoningEffort,
                     supportedEfforts = resolved.supportedReasoningEfforts
@@ -147,7 +149,15 @@ class ScheduledTaskWorker(
         var finalText = ""
         var errorText: String? = null
         val toolSteps = mutableListOf<com.pocketagent.core.llm.ToolStepRecord>()
-        var uiMeta = emptyMap<String, String>()
+        val initialEffort = ModelCapabilityCatalog.resolveEffectiveReasoningEffort(
+            requested = settings.reasoningEffort,
+            supportedEfforts = container.modelRouter.resolveCapabilities(profile).supportedReasoningEfforts
+        ) ?: AppSettingsPrefs.REASONING_NONE
+        var uiMeta: Map<String, String> = buildMap {
+            val modelName = profile.displayModelName()
+            if (modelName.isNotBlank()) put("modelName", modelName)
+            put("reasoningEffort", initialEffort)
+        }
 
         val completedWithinLimit = runCatching {
             withTimeout(180_000L) {

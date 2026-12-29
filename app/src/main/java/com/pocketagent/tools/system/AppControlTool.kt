@@ -130,11 +130,19 @@ class AndroidAppControlDelegate(
 
         return buildJsonObject {
             if (active != null) {
+                val activeCaps = modelRouter.resolveCapabilities(active)
                 put("activeProfile", buildJsonObject {
                     put("id", active.id)
                     put("name", active.name)
                     put("type", active.type.name)
                     put("modelId", active.modelId)
+                    put("capabilities", buildJsonObject {
+                        put("supportsVision", activeCaps.supportsVision)
+                        put("supportsImageGeneration", activeCaps.supportsImageGeneration)
+                        put("supportsReasoning", activeCaps.supportsReasoning)
+                        put("supportsToolCalling", activeCaps.supportsToolCalling)
+                        put("maxContextTokens", activeCaps.maxContextTokens)
+                    })
                 })
             }
             put("profiles", buildJsonArray {

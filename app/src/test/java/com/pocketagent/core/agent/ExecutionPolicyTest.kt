@@ -296,4 +296,60 @@ class ExecutionPolicyTest {
         assertTrue(lastObservedGrant?.unlockedScopes?.isEmpty() == true)
         assertEquals(ExecutionMode.AUTO_DECIDE, lastObservedGrant?.mode)
     }
+
+    @Test
+    fun consolidatedTools_respectChatReadOnlyAndTaintedMutationRules() {
+        fun stubTool(toolName: String, level: RiskLevel = RiskLevel.READ_ONLY) = object : AgentTool {
+            override val name = toolName
+            override val description = toolName
+            override val parametersSchema = buildJsonObject { put("type", "object") }
+            override val riskLevel = level
+            override suspend fun execute(args: JsonObject, approvedSelection: Set<String>?) = ToolResult(true, "ok")
+        }
+
+        val intentTool = stubTool("android_intent")
+        val providerTool = stubTool("content_provider")
+        val deviceTool = stubTool("device_control")
+
+        // Mode 1 exposure
+        assertTrue(PrivacyShield.isToolExposedInMode(intentTool, ExecutionMode.CHAT_READ_ONLY, false))
+        assertTrue(PrivacyShield.isToolExposedInMode(providerTool, ExecutionMode.CHAT_READ_ONLY, false))
+        assertTrue(PrivacyShield.isToolExposedInMode(deviceTool, ExecutionMode.CHAT_READ_ONLY, false))
+
+        // Mode 1 action allowlist
+        assertTrue(PrivacyShield.isToolActionAllowedInChatReadOnly(intentTool, buildJsonObject { put("action", "list_apps") }))
+        assertTrue(PrivacyShield.isToolActionAllowedInChatReadOnly(intentTool, buildJsonObject { put("action", "app_info") }))
+        assertFalse(PrivacyShield.isToolActionAllowedInChatReadOnly(intentTool, buildJsonObject { put("action", "launch_app") }))
+        assertFalse(PrivacyShield.isToolActionAllowedInChatReadOnly(intentTool, buildJsonObject { put("action", "start_intent") }))
+
+        assertTrue(PrivacyShield.isToolActionAllowedInChatReadOnly(providerTool, buildJsonObject { put("action", "query") }))
+        assertTrue(PrivacyShield.isToolActionAllowedInChatReadOnly(providerTool, buildJsonObject { put("action", "media_recent") }))
+        assertTrue(PrivacyShield.isToolActionAllowedInChatReadOnly(providerTool, buildJsonObject { put("action", "contacts_search") }))
+        assertTrue(PrivacyShield.isToolActionAllowedInChatReadOnly(providerTool, buildJsonObject { put("action", "calendar_list") }))
+        assertFalse(PrivacyShield.isToolActionAllowedInChatReadOnly(providerTool, buildJsonObject { put("action", "calendar_create") }))
+        assertFalse(PrivacyShield.isToolActionAllowedInChatReadOnly(providerTool, buildJsonObject { put("action", "contacts_create") }))
+
+        assertTrue(PrivacyShield.isToolActionAllowedInChatReadOnly(deviceTool, buildJsonObject { put("action", "get_status") }))
+        assertTrue(PrivacyShield.isToolActionAllowedInChatReadOnly(deviceTool, buildJsonObject { put("action", "get_location") }))
+        assertTrue(PrivacyShield.isToolActionAllowedInChatReadOnly(deviceTool, buildJsonObject { put("action", "clipboard_read") }))
+        assertFalse(PrivacyShield.isToolActionAllowedInChatReadOnly(deviceTool, buildJsonObject { put("action", "clipboard_write") }))
+
+        // Tainted mutation escalations
+        assertTrue(PrivacyShield.isSensitiveMutationWhenTainted(intentTool, buildJsonObject { put("action", "dial_phone") }))
+        assertTrue(PrivacyShield.isSensitiveMutationWhenTainted(intentTool, buildJsonObject { put("action", "compose_sms") }))
+        assertTrue(PrivacyShield.isSensitiveMutationWhenTainted(intentTool, buildJsonObject { put("action", "compose_email") }))
+        assertTrue(PrivacyShield.isSensitiveMutationWhenTainted(intentTool, buildJsonObject { put("action", "share_content") }))
+        assertTrue(PrivacyShield.isSensitiveMutationWhenTainted(intentTool, buildJsonObject { put("action", "open_url") }))
+        assertTrue(PrivacyShield.isSensitiveMutationWhenTainted(intentTool, buildJsonObject { put("action", "start_intent") }))
+        assertFalse(PrivacyShield.isSensitiveMutationWhenTainted(intentTool, buildJsonObject { put("action", "list_apps") }))
+
+        assertTrue(PrivacyShield.isSensitiveMutationWhenTainted(providerTool, buildJsonObject { put("action", "calendar_create") }))
+        assertTrue(PrivacyShield.isSensitiveMutationWhenTainted(providerTool, buildJsonObject { put("action", "calendar_update") }))
+        assertTrue(PrivacyShield.isSensitiveMutationWhenTainted(providerTool, buildJsonObject { put("action", "calendar_delete") }))
+        assertTrue(PrivacyShield.isSensitiveMutationWhenTainted(providerTool, buildJsonObject { put("action", "contacts_create") }))
+        assertFalse(PrivacyShield.isSensitiveMutationWhenTainted(providerTool, buildJsonObject { put("action", "query") }))
+
+        assertTrue(PrivacyShield.isSensitiveMutationWhenTainted(deviceTool, buildJsonObject { put("action", "clipboard_write") }))
+        assertFalse(PrivacyShield.isSensitiveMutationWhenTainted(deviceTool, buildJsonObject { put("action", "clipboard_read") }))
+    }
 }

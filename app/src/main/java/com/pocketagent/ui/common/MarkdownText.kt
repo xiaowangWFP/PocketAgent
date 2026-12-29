@@ -9,16 +9,16 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.DisableSelection
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -32,6 +32,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -316,10 +319,11 @@ fun MarkdownText(
         }
     }
 
-    Column(
-        modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
+    SelectionContainer(modifier = modifier) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
         for (block in blocks) {
             when (block) {
                 is MarkdownBlock.Heading -> {
@@ -349,31 +353,33 @@ fun MarkdownText(
                         border = BorderStroke(1.dp, borderColor)
                     ) {
                         Column(modifier = Modifier.fillMaxWidth()) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 10.dp, vertical = 5.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = block.language.ifBlank { "code" },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = pocketColors.text3,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Text(
-                                    text = if (copied) "已复制" else "复制",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Medium,
-                                    color = if (copied) pocketColors.success else linkColor,
+                            DisableSelection {
+                                Row(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .clickable {
-                                            clipboard.setText(AnnotatedString(block.code))
-                                            copied = true
-                                        }
-                                        .padding(horizontal = 6.dp, vertical = 2.dp)
-                                )
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = block.language.ifBlank { "code" },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = pocketColors.text3,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Text(
+                                        text = if (copied) "已复制" else "复制",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Medium,
+                                        color = if (copied) pocketColors.success else linkColor,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .clickable {
+                                                clipboard.setText(AnnotatedString(block.code))
+                                                copied = true
+                                            }
+                                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
                             }
                             HorizontalDivider(color = borderColor)
                             Box(
@@ -414,23 +420,24 @@ fun MarkdownText(
                     }
                 }
                 is MarkdownBlock.Blockquote -> {
-                    Row(
+                    val railColor = pocketColors.border
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(IntrinsicSize.Min)
                             .clip(RoundedCornerShape(8.dp))
                             .background(codeBg.copy(alpha = 0.65f))
+                            .drawBehind {
+                                drawRect(
+                                    color = railColor,
+                                    topLeft = Offset.Zero,
+                                    size = Size(2.5.dp.toPx(), size.height)
+                                )
+                            }
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .width(2.5.dp)
-                                .fillMaxHeight()
-                                .background(pocketColors.border)
-                        )
                         Text(
                             text = buildInlineAnnotated(block.spans, codeBg, codeFg, linkColor, onOpenUrl),
                             style = bodyStyle.copy(color = pocketColors.text2),
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            modifier = Modifier.padding(start = 12.5.dp, end = 10.dp, top = 6.dp, bottom = 6.dp)
                         )
                     }
                 }
@@ -493,6 +500,7 @@ fun MarkdownText(
                     )
                 }
             }
+        }
         }
     }
 }

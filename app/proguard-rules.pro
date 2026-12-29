@@ -50,3 +50,9 @@
 -dontwarn com.google.ai.edge.litertlm.**
 -keep class com.google.gson.** { *; }
 -dontwarn com.google.gson.**
+
+# Shizuku UserService & AIDL
+-keep class rikka.shizuku.** { *; }
+-keep class moe.shizuku.** { *; }
+-keep class com.pocketagent.tools.system.ShizukuShellUserService { *; }
+-keep class com.pocketagent.tools.system.IShizukuShellService** { *; }

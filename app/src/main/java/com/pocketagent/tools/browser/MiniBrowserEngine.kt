@@ -2,7 +2,10 @@ package com.pocketagent.tools.browser
 
 import android.annotation.SuppressLint
 import android.app.DownloadManager
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.net.Uri
@@ -17,6 +20,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.core.content.ContextCompat
 import com.pocketagent.core.agent.PrivacyScope
 import com.pocketagent.core.agent.currentPrivacyGrant
 import com.pocketagent.core.llm.ModelRouter
@@ -24,6 +28,7 @@ import com.pocketagent.core.llm.OpenAiCompatibleProvider
 import com.pocketagent.core.llm.ProviderType
 import com.pocketagent.tools.ToolResult
 import com.pocketagent.tools.file.OfflineOcrEngine
+import com.pocketagent.tools.reportToolProgress
 import com.pocketagent.ui.chat.ImageAttachmentHelper
 import java.io.File
 import kotlinx.coroutines.CompletableDeferred
@@ -270,17 +275,17 @@ class MiniBrowserEngine(
         val engineLabel = SearchEngine.fromKey(engine).label
         val loadErr = loadUrlAndWait(searchUrl)
         val extracted = extractCurrentPage()
-        if (loadErr != null && extracted == null) {
-            return@withLock ToolResult(false, "搜索失败（$engineLabel）：$loadErr")
+        if (WebContentExtractor.isBrowserErrorPage(loadErr, extracted)) {
+            val detail = loadErr ?: extracted?.title?.ifBlank { "页面无法加载" } ?: "页面无法加载"
+            return@withLock ToolResult(false, "搜索失败（$engineLabel）：$detail")
         }
         if (extracted == null) {
             return@withLock ToolResult(false, "搜索页面已请求（$engineLabel），但未能读取页面内容。")
         }
         val formatted = WebContentExtractor.formatExtractedPage(extracted, 0, maxChars)
-        val prefix = if (loadErr != null) "（加载提示：$loadErr）\n" else ""
         ToolResult(
             success = true,
-            content = "${prefix}[搜索引擎：$engineLabel | 关键词：$query]\n$formatted",
+            content = "[搜索引擎：$engineLabel | 关键词：$query]\n$formatted",
             uiMetadata = buildBrowserMeta(extracted.url, extracted.title)
         )
     }
@@ -288,17 +293,17 @@ class MiniBrowserEngine(
     override suspend fun open(url: String, maxChars: Int): ToolResult = opMutex.withLock {
         val loadErr = loadUrlAndWait(url)
         val extracted = extractCurrentPage()
-        if (loadErr != null && extracted == null) {
-            return@withLock ToolResult(false, "打开网页失败：$loadErr")
+        if (WebContentExtractor.isBrowserErrorPage(loadErr, extracted)) {
+            val detail = loadErr ?: extracted?.title?.ifBlank { "页面无法加载" } ?: "页面无法加载"
+            return@withLock ToolResult(false, "打开网页失败（$url）：$detail")
         }
         if (extracted == null) {
             return@withLock ToolResult(false, "网页已请求（$url），但未能读取页面内容。")
         }
         val formatted = WebContentExtractor.formatExtractedPage(extracted, 0, maxChars)
-        val prefix = if (loadErr != null) "（加载提示：$loadErr）\n" else ""
         ToolResult(
             success = true,
-            content = "$prefix$formatted",
+            content = formatted,
             uiMetadata = buildBrowserMeta(extracted.url, extracted.title)
         )
     }
@@ -339,6 +344,9 @@ class MiniBrowserEngine(
         delay(350L)
         val extracted = extractCurrentPage()
             ?: return@withLock ToolResult(true, "已点击 [$elementId] $clickedLabel。")
+        if (WebContentExtractor.isBrowserErrorPage(null, extracted)) {
+            return@withLock ToolResult(false, "页面加载失败：${extracted.title.ifBlank { "网页无法打开" }}")
+        }
         ToolResult(
             success = true,
             content = "已点击 [$elementId] $clickedLabel\n\n" +
@@ -374,6 +382,9 @@ class MiniBrowserEngine(
         }
         val extracted = extractCurrentPage()
             ?: return@withLock ToolResult(true, "已在 [$elementId] 输入文本${if (submit) "并提交" else ""}。")
+        if (WebContentExtractor.isBrowserErrorPage(null, extracted)) {
+            return@withLock ToolResult(false, "页面加载失败：${extracted.title.ifBlank { "网页无法打开" }}")
+        }
         ToolResult(
             success = true,
             content = "已在 [$elementId] 输入文本${if (submit) "并提交" else ""}\n\n" +
@@ -410,6 +421,9 @@ class MiniBrowserEngine(
         delay(300L)
         val extracted = extractCurrentPage()
             ?: return@withLock ToolResult(true, "已返回上一页。")
+        if (WebContentExtractor.isBrowserErrorPage(null, extracted)) {
+            return@withLock ToolResult(false, "页面加载失败：${extracted.title.ifBlank { "网页无法打开" }}")
+        }
         ToolResult(
             success = true,
             content = "已返回上一页\n\n" + WebContentExtractor.formatExtractedPage(extracted, 0, maxChars),
@@ -429,6 +443,9 @@ class MiniBrowserEngine(
         delay(300L)
         val extracted = extractCurrentPage()
             ?: return@withLock ToolResult(true, "已前进至下一页。")
+        if (WebContentExtractor.isBrowserErrorPage(null, extracted)) {
+            return@withLock ToolResult(false, "页面加载失败：${extracted.title.ifBlank { "网页无法打开" }}")
+        }
         ToolResult(
             success = true,
             content = "已前进至下一页\n\n" + WebContentExtractor.formatExtractedPage(extracted, 0, maxChars),
@@ -446,6 +463,9 @@ class MiniBrowserEngine(
         delay(400L)
         val extracted = extractCurrentPage()
             ?: return@withLock ToolResult(true, "已刷新当前页面。")
+        if (WebContentExtractor.isBrowserErrorPage(null, extracted)) {
+            return@withLock ToolResult(false, "页面加载失败：${extracted.title.ifBlank { "网页无法打开" }}")
+        }
         ToolResult(
             success = true,
             content = "已刷新页面\n\n" + WebContentExtractor.formatExtractedPage(extracted, 0, maxChars),
@@ -494,18 +514,195 @@ class MiniBrowserEngine(
         )
     }
 
-    override suspend fun download(url: String, fileName: String?): ToolResult = withContext(Dispatchers.IO) {
+    override suspend fun download(
+        url: String,
+        fileName: String?,
+        waitForCompletion: Boolean,
+        waitSec: Int
+    ): ToolResult {
         val guessed = fileName?.replace(Regex("[\\\\/:*?\"<>|]"), "_")
             ?: URLUtil.guessFileName(url, null, null).ifBlank { "download_${System.currentTimeMillis()}" }
-        val res = enqueueSystemDownload(url, guessed)
-        res.fold(
-            onSuccess = { id ->
-                ToolResult(true, "已提交系统 DownloadManager 后台下载：$guessed（任务 ID：$id，保存于 Download 目录）。")
-            },
-            onFailure = { err ->
-                ToolResult(false, "启动系统下载失败：${err.message}")
+        val res = withContext(Dispatchers.IO) { enqueueSystemDownload(url, guessed) }
+        val id = res.getOrElse { err ->
+            return ToolResult(false, "启动系统下载失败：${err.message}")
+        }
+        if (!waitForCompletion) {
+            val snap = withContext(Dispatchers.IO) { queryDownloadSnapshot(id, guessed) }
+            return DownloadStatusFormatter.formatToolResult(snap, guessed)
+        }
+        val (finalSnap, stalledPaused) = awaitDownloadCompletion(id, guessed, waitSec.coerceIn(1, 180))
+        return DownloadStatusFormatter.formatToolResult(finalSnap, guessed, stalledPaused)
+    }
+
+    override suspend fun downloadStatus(downloadId: Long, waitSec: Int): ToolResult {
+        if (waitSec <= 0) {
+            val snap = withContext(Dispatchers.IO) { queryDownloadSnapshot(downloadId, null) }
+            val fallbackName = snap.title ?: "下载任务 #$downloadId"
+            return DownloadStatusFormatter.formatToolResult(snap, fallbackName)
+        }
+        val fallbackName = "下载任务 #$downloadId"
+        val (finalSnap, stalledPaused) = awaitDownloadCompletion(downloadId, fallbackName, waitSec.coerceIn(1, 180))
+        return DownloadStatusFormatter.formatToolResult(finalSnap, fallbackName, stalledPaused)
+    }
+
+    private suspend fun awaitDownloadCompletion(
+        downloadId: Long,
+        fallbackName: String,
+        waitSec: Int
+    ): Pair<DownloadProgressSnapshot, Boolean> {
+        val completedSignal = CompletableDeferred<Unit>()
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                val id = intent?.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L) ?: -1L
+                if (id == downloadId) {
+                    completedSignal.complete(Unit)
+                }
             }
+        }
+        var registered = false
+        try {
+            runCatching {
+                ContextCompat.registerReceiver(
+                    appContext,
+                    receiver,
+                    IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE),
+                    ContextCompat.RECEIVER_EXPORTED
+                )
+                registered = true
+            }
+            val deadlineMs = System.currentTimeMillis() + waitSec * 1_000L
+            var pausedZeroBytesSinceMs: Long? = null
+            while (true) {
+                val snap = withContext(Dispatchers.IO) { queryDownloadSnapshot(downloadId, fallbackName) }
+                when (snap.status) {
+                    DownloadTaskStatus.SUCCESSFUL,
+                    DownloadTaskStatus.FAILED,
+                    DownloadTaskStatus.NOT_FOUND -> return snap to false
+                    else -> Unit
+                }
+                reportToolProgress(
+                    DownloadStatusFormatter.formatProgressHint(snap.title ?: fallbackName, snap)
+                )
+                if (snap.status == DownloadTaskStatus.PAUSED && snap.bytesDownloaded <= 0L) {
+                    val now = System.currentTimeMillis()
+                    val started = pausedZeroBytesSinceMs ?: now.also { pausedZeroBytesSinceMs = it }
+                    if (now - started >= 20_000L) {
+                        return snap to true
+                    }
+                } else {
+                    pausedZeroBytesSinceMs = null
+                }
+                val remainingMs = deadlineMs - System.currentTimeMillis()
+                if (remainingMs <= 0L) {
+                    return snap to false
+                }
+                val wokeByBroadcast = withTimeoutOrNull(minOf(1_500L, remainingMs)) {
+                    completedSignal.await()
+                    true
+                } == true
+                if (wokeByBroadcast) {
+                    val finalSnap = withContext(Dispatchers.IO) { queryDownloadSnapshot(downloadId, fallbackName) }
+                    return finalSnap to false
+                }
+            }
+        } finally {
+            if (registered) {
+                runCatching { appContext.unregisterReceiver(receiver) }
+            }
+        }
+    }
+
+    private fun queryDownloadSnapshot(
+        downloadId: Long,
+        fallbackFileName: String?
+    ): DownloadProgressSnapshot {
+        val dm = appContext.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
+            ?: return DownloadProgressSnapshot(
+                downloadId = downloadId,
+                status = DownloadTaskStatus.FAILED,
+                reasonText = "无法获取系统下载服务（DownloadManager）"
+            )
+        val query = DownloadManager.Query().setFilterById(downloadId)
+        dm.query(query)?.use { cursor ->
+            if (!cursor.moveToFirst()) {
+                return DownloadProgressSnapshot(
+                    downloadId = downloadId,
+                    status = DownloadTaskStatus.NOT_FOUND
+                )
+            }
+            val statusIdx = cursor.getColumnIndex(DownloadManager.COLUMN_STATUS)
+            val reasonIdx = cursor.getColumnIndex(DownloadManager.COLUMN_REASON)
+            val dlIdx = cursor.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)
+            val totalIdx = cursor.getColumnIndex(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)
+            val titleIdx = cursor.getColumnIndex(DownloadManager.COLUMN_TITLE)
+            val uriIdx = cursor.getColumnIndex(DownloadManager.COLUMN_LOCAL_URI)
+
+            val rawStatus = if (statusIdx >= 0) cursor.getInt(statusIdx) else DownloadManager.STATUS_PENDING
+            val rawReason = if (reasonIdx >= 0) cursor.getInt(reasonIdx) else 0
+            val downloaded = if (dlIdx >= 0) cursor.getLong(dlIdx).coerceAtLeast(0L) else 0L
+            var total = if (totalIdx >= 0) cursor.getLong(totalIdx) else -1L
+            val title = if (titleIdx >= 0) cursor.getString(titleIdx)?.takeIf { it.isNotBlank() } else fallbackFileName
+            val localUri = if (uriIdx >= 0) cursor.getString(uriIdx) else null
+
+            val resolvedPath = localUri?.let { raw ->
+                val parsed = runCatching { Uri.parse(raw) }.getOrNull()
+                if (parsed?.scheme == "file") parsed.path else null
+            } ?: fallbackFileName?.takeIf { it.isNotBlank() }?.let {
+                File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), it).absolutePath
+            }
+
+            val status = when (rawStatus) {
+                DownloadManager.STATUS_PENDING -> DownloadTaskStatus.PENDING
+                DownloadManager.STATUS_RUNNING -> DownloadTaskStatus.RUNNING
+                DownloadManager.STATUS_PAUSED -> DownloadTaskStatus.PAUSED
+                DownloadManager.STATUS_SUCCESSFUL -> DownloadTaskStatus.SUCCESSFUL
+                DownloadManager.STATUS_FAILED -> DownloadTaskStatus.FAILED
+                else -> DownloadTaskStatus.PENDING
+            }
+            if (status == DownloadTaskStatus.SUCCESSFUL && total <= 0L && resolvedPath != null) {
+                val f = File(resolvedPath)
+                if (f.exists() && f.isFile) {
+                    total = f.length()
+                }
+            }
+            val reasonText = when (status) {
+                DownloadTaskStatus.PAUSED -> mapDownloadPauseReason(rawReason)
+                DownloadTaskStatus.FAILED -> mapDownloadErrorReason(rawReason)
+                else -> null
+            }
+            return DownloadProgressSnapshot(
+                downloadId = downloadId,
+                status = status,
+                bytesDownloaded = downloaded,
+                totalBytes = total,
+                localPath = resolvedPath,
+                title = title,
+                reasonText = reasonText
+            )
+        }
+        return DownloadProgressSnapshot(
+            downloadId = downloadId,
+            status = DownloadTaskStatus.NOT_FOUND
         )
+    }
+
+    private fun mapDownloadPauseReason(reason: Int): String = when (reason) {
+        DownloadManager.PAUSED_WAITING_FOR_NETWORK -> "等待网络恢复"
+        DownloadManager.PAUSED_QUEUED_FOR_WIFI -> "等待 Wi-Fi 连接"
+        DownloadManager.PAUSED_WAITING_TO_RETRY -> "网络波动，等待系统自动重试"
+        else -> "系统已暂停（code=$reason）"
+    }
+
+    private fun mapDownloadErrorReason(reason: Int): String = when (reason) {
+        in 400..599 -> "服务器返回 HTTP $reason"
+        DownloadManager.ERROR_INSUFFICIENT_SPACE -> "手机存储空间不足"
+        DownloadManager.ERROR_HTTP_DATA_ERROR -> "HTTP 数据传输错误"
+        DownloadManager.ERROR_CANNOT_RESUME -> "服务器不支持断点续传"
+        DownloadManager.ERROR_FILE_ALREADY_EXISTS -> "目标文件已存在"
+        DownloadManager.ERROR_DEVICE_NOT_FOUND -> "存储设备不可用"
+        DownloadManager.ERROR_TOO_MANY_REDIRECTS -> "重定向次数过多"
+        DownloadManager.ERROR_UNHANDLED_HTTP_CODE -> "无法处理的 HTTP 响应"
+        else -> "下载失败（code=$reason）"
     }
 
     override suspend fun screenshotVision(prompt: String?): ToolResult = opMutex.withLock {
@@ -534,15 +731,24 @@ class MiniBrowserEngine(
         } ?: return@withLock ToolResult(false, "截取网页画面失败（页面可能尚未完成渲染）。")
 
         val question = prompt?.ifBlank { null } ?: "请描述当前网页画面中的关键内容、图表数据或界面提示。"
-        val profile = modelRouter?.getActiveProfile()
-        val canVision = profile != null &&
+        val router = modelRouter
+        val profile = router?.getActiveProfile()
+        if (router != null &&
+            profile != null &&
             profile.type == ProviderType.OPENAI_COMPATIBLE &&
-            (profile.capabilities.supportsVision || OpenAiCompatibleProvider.isLikelyVisionModel(profile.modelId))
-
-        if (canVision && profile != null && modelRouter != null) {
+            router.resolveCapabilities(profile).supportsVision
+        ) {
             val b64 = withContext(Dispatchers.IO) { ImageAttachmentHelper.encodeFileToBase64Jpeg(savedFile) }
             if (b64 != null) {
-                val descRes = modelRouter.createProvider(profile).describeImage(b64, question)
+                if (prompt.isNullOrBlank()) {
+                    return@withLock ToolResult(
+                        success = true,
+                        content = "已截取当前网页画面（${savedFile.name}），请直接查看附带图片内容。",
+                        uiMetadata = emptyMap(),
+                        attachedImagesBase64 = listOf(b64)
+                    )
+                }
+                val descRes = router.createProvider(profile).describeImage(b64, question)
                 if (descRes.isSuccess) {
                     return@withLock ToolResult(
                         success = true,
@@ -620,7 +826,9 @@ class MiniBrowserEngine(
     }
 
     private fun buildBrowserMeta(url: String, title: String): Map<String, String> =
-        if (url.isBlank()) {
+        if (!url.startsWith("http://", ignoreCase = true) &&
+            !url.startsWith("https://", ignoreCase = true)
+        ) {
             emptyMap()
         } else {
             mapOf(

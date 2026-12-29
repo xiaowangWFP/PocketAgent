@@ -24,6 +24,7 @@ import com.pocketagent.data.db.AppDatabase
 import com.pocketagent.data.prefs.AppSettingsPrefs
 import com.pocketagent.data.prefs.SecurePrefs
 import com.pocketagent.service.FloatingOverlayManager
+import com.pocketagent.tools.AgentTool
 import com.pocketagent.tools.ToolRegistry
 import com.pocketagent.tools.browser.MiniBrowserEngine
 import com.pocketagent.tools.browser.WebBrowserTool
@@ -31,7 +32,6 @@ import com.pocketagent.tools.file.EditTextFileTool
 import com.pocketagent.tools.file.ExportDocumentTool
 import com.pocketagent.tools.file.FileOrganizeTool
 import com.pocketagent.tools.file.ListDirectoryTool
-import com.pocketagent.tools.file.MediaStoreTool
 import com.pocketagent.tools.file.OcrImageTool
 import com.pocketagent.tools.file.OfflineOcrEngine
 import com.pocketagent.tools.file.PathSecurityValidator
@@ -43,18 +43,20 @@ import com.pocketagent.tools.phoneuse.PhoneActionTool
 import com.pocketagent.tools.phoneuse.PhoneGetScreenTool
 import com.pocketagent.tools.phoneuse.SensitiveScreenGuard
 import com.pocketagent.tools.system.AndroidAppControlDelegate
+import com.pocketagent.tools.system.AndroidIntentTool
 import com.pocketagent.tools.system.AppControlTool
-import com.pocketagent.tools.system.AppManagerTool
 import com.pocketagent.tools.system.CalculatorDataTool
-import com.pocketagent.tools.system.CalendarAlarmTool
-import com.pocketagent.tools.system.ContactsTool
+import com.pocketagent.tools.system.ContentProviderTool
+import com.pocketagent.tools.system.DefaultToolBridgeDispatcher
 import com.pocketagent.tools.system.DeviceControlTool
+import com.pocketagent.tools.system.LocalProcessShellBackend
 import com.pocketagent.tools.system.LocalShellTool
+import com.pocketagent.tools.system.LoopbackToolBridge
 import com.pocketagent.tools.system.NotificationSummaryTool
 import com.pocketagent.tools.system.PlanTool
 import com.pocketagent.tools.system.SaveMemoryTool
 import com.pocketagent.tools.system.ScheduledTaskTool
-import com.pocketagent.tools.system.SystemActionTool
+import com.pocketagent.tools.system.ShizukuManager
 import com.pocketagent.ui.chat.TtsSpeaker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -119,10 +121,19 @@ class AppContainer(context: Context) {
     private var cachedPhoneUseBlockedPackages: Set<String> = emptySet()
 
     @Volatile
+    private var cachedPhoneUseEnabled: Boolean = false
+
+    @Volatile
     private var cachedExecutionMode: ExecutionMode = ExecutionMode.AUTO_DECIDE
 
     @Volatile
     private var cachedPrivacyDirectories: Set<String> = emptySet()
+
+    @Volatile
+    private var bridgeToolLookupRef: (String) -> AgentTool? = { null }
+
+    @Volatile
+    private var bridgeToolNamesRef: () -> List<String> = { emptyList() }
 
     @Volatile
     var activeTurnGrant: TurnPrivacyGrant = TurnPrivacyGrant()
@@ -141,6 +152,7 @@ class AppContainer(context: Context) {
 
     val appLauncherHelper: AppLauncherHelper = AppLauncherHelper(appContext)
     val sensitiveScreenGuard: SensitiveScreenGuard = SensitiveScreenGuard()
+    val shizukuManager: ShizukuManager = ShizukuManager(appContext)
     val ttsSpeaker: TtsSpeaker = TtsSpeaker(appContext)
     val miniBrowserEngine: MiniBrowserEngine = MiniBrowserEngine(
         appContext = appContext,
@@ -202,21 +214,44 @@ class AppContainer(context: Context) {
             EditTextFileTool(pathValidator, undoManager),
             ExportDocumentTool(appContext, pathValidator),
             TranscribeAudioTool(pathValidator, modelRouter, securePrefs, httpClient),
-            MediaStoreTool(appContext, pathValidator),
-            CalendarAlarmTool(appContext),
-            ContactsTool(appContext),
             NotificationSummaryTool(appContext),
             SaveMemoryTool(database.userMemoryDao()),
             CalculatorDataTool(pathValidator),
             PlanTool(),
-            SystemActionTool(appContext, pathValidator, appLauncherHelper, ttsSpeaker),
-            DeviceControlTool(appContext),
-            AppManagerTool(appContext, appLauncherHelper),
-            LocalShellTool(pathValidator) { cachedPrivacyDirectories },
+            AndroidIntentTool(appContext, pathValidator, appLauncherHelper),
+            ContentProviderTool(appContext),
+            DeviceControlTool(appContext, pathValidator, ttsSpeaker),
+            LocalShellTool(
+                pathValidator = pathValidator,
+                privacyDirectoriesProvider = { cachedPrivacyDirectories },
+                backendProvider = {
+                    if (shizukuManager.isActiveAndReady()) {
+                        shizukuManager.createBackend()
+                    } else {
+                        LocalProcessShellBackend()
+                    }
+                },
+                bridgeFactory = { grant ->
+                    LoopbackToolBridge(
+                        DefaultToolBridgeDispatcher(
+                            toolLookup = { name -> bridgeToolLookupRef(name) },
+                            listToolNames = { bridgeToolNamesRef() },
+                            grant = grant,
+                            privacyDirectories = cachedPrivacyDirectories,
+                            phoneUseEnabled = cachedPhoneUseEnabled,
+                            privacyCheck = { paths ->
+                                val active = modelRouter.getActiveProfile()
+                                if (active != null) modelRouter.checkPrivacyViolation(paths, active) else null
+                            },
+                            sandboxChecker = { tool, args -> isToolArgsInsideSandbox(tool, args) }
+                        )
+                    )
+                }
+            ),
             WebBrowserTool(miniBrowserEngine),
             ScheduledTaskTool(scheduledTaskManager),
             AppControlTool(appControlDelegate),
-            PhoneGetScreenTool(appLauncherHelper, modelRouter),
+            PhoneGetScreenTool(appLauncherHelper, modelRouter, offlineOcrEngine),
             PhoneActionTool(
                 appLauncherHelper = appLauncherHelper,
                 guard = sensitiveScreenGuard,
@@ -251,18 +286,13 @@ class AppContainer(context: Context) {
         maxStepsProvider = {
             settingsPrefs.snapshot().maxAgentSteps
         },
-        reasoningEffortProvider = {
-            val active = modelRouter.getActiveProfile()
+        reasoningEffortProvider = { runProfile ->
             val requested = settingsPrefs.snapshot().reasoningEffort
-            if (active != null) {
-                val resolved = modelRouter.resolveCapabilities(active)
-                ModelCapabilityCatalog.resolveEffectiveReasoningEffort(
-                    requested = requested,
-                    supportedEfforts = resolved.supportedReasoningEfforts
-                )
-            } else {
-                requested
-            }
+            val resolved = modelRouter.resolveCapabilities(runProfile)
+            ModelCapabilityCatalog.resolveEffectiveReasoningEffort(
+                requested = requested,
+                supportedEfforts = resolved.supportedReasoningEfforts
+            )
         },
         contextLimitProvider = {
             val active = modelRouter.getActiveProfile()
@@ -287,28 +317,42 @@ class AppContainer(context: Context) {
         privacyDirectoriesProvider = {
             settingsPrefs.snapshot().privacyDirectories
         },
-        sandboxChecker = { tool, args ->
-            when (tool.name) {
-                "local_shell" -> (tool as? LocalShellTool)?.isSandboxOnlyArgs(args) == true
-                "file_organize", "edit_text_file", "export_document" -> {
-                    val paths = tool.extractPaths(args)
-                    paths.isNotEmpty() && paths.all { pathValidator.isInsideSandbox(it) }
-                }
-                else -> false
-            }
-        },
+        sandboxChecker = { tool, args -> isToolArgsInsideSandbox(tool, args) },
         onTurnGrantChanged = { grant ->
             activeTurnGrant = grant
         }
     )
 
+    private fun isToolArgsInsideSandbox(
+        tool: AgentTool,
+        args: kotlinx.serialization.json.JsonObject
+    ): Boolean = when (tool.name) {
+        "local_shell" -> (tool as? LocalShellTool)?.isSandboxOnlyArgs(args) == true
+        "file_organize", "edit_text_file", "export_document" -> {
+            val paths = tool.extractPaths(args)
+            paths.isNotEmpty() && paths.all { pathValidator.isInsideSandbox(it) }
+        }
+        else -> false
+    }
+
     init {
+        bridgeToolLookupRef = { name ->
+            toolRegistry.get(name) ?: pluginManager.buildDynamicTools().firstOrNull { it.name == name }
+        }
+        bridgeToolNamesRef = {
+            val names = LinkedHashSet<String>()
+            toolRegistry.all().forEach { names += it.name }
+            pluginManager.buildDynamicTools().forEach { names += it.name }
+            names.toList()
+        }
         containerScope.launch {
             settingsPrefs.settingsFlow.collect { snap ->
                 cachedPhoneUseBlockedPackages = snap.phoneUseBlockedPackages
+                cachedPhoneUseEnabled = snap.phoneUseEnabled
                 cachedExecutionMode = ExecutionMode.fromKey(snap.executionMode)
                 cachedPrivacyDirectories = snap.privacyDirectories
                 floatingOverlayManager.setPersistentMode(snap.persistentFloatingIcon)
+                shizukuManager.setEnabled(snap.shizukuEnabled)
             }
         }
     }

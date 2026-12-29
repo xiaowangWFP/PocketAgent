@@ -2,13 +2,39 @@
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
-    android:viewportWidth="108"
-    android:viewportHeight="108">
-    <!-- Minimal pocket/folder silhouette with sparkle dot -->
+    android:viewportWidth="216"
+    android:viewportHeight="216">
+    <!-- ④ 暗夜大眼猫耳: 24x24 pixel grid mapped at 7 units/px centered inside 66dp safe circle -->
+    <!-- Cream pixel cat-ear head silhouette -->
     <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M30,40 C30,36.69 32.69,34 36,34 L48,34 L53,40 L72,40 C75.31,40 78,42.69 78,46 L78,66 C78,72.63 72.63,78 66,78 L42,78 C35.37,78 30,72.63 30,66 Z" />
+        android:fillColor="#FAF9F5"
+        android:pathData="M66,59H73V66H80V73H87V80H129V73H136V66H143V59H150V87H157V150H59V87H66Z" />
+    <!-- Warm cream bottom bevel -->
     <path
-        android:fillColor="#4F6BED"
-        android:pathData="M54,48 L56.8,55.2 L64,58 L56.8,60.8 L54,68 L51.2,60.8 L44,58 L51.2,55.2 Z" />
+        android:fillColor="#E4DEC9"
+        android:pathData="M66,150H150V157H66Z" />
+    <!-- Coral inner-ear pixels -->
+    <path
+        android:fillColor="#D97757"
+        android:pathData="M73,73H80V80H73ZM136,73H143V80H136Z" />
+    <!-- Dark charcoal pixel visor screen -->
+    <path
+        android:fillColor="#1F1E1D"
+        android:pathData="M73,94H143V143H73Z" />
+    <!-- 2x2 glowing coral pixel eyes -->
+    <path
+        android:fillColor="#D97757"
+        android:pathData="M80,101H94V115H80ZM122,101H136V115H122Z" />
+    <!-- 1x1 cream eye glints -->
+    <path
+        android:fillColor="#FAF9F5"
+        android:pathData="M80,101H87V108H80ZM122,101H129V108H122Z" />
+    <!-- 1x1 soft pink blush cheeks -->
+    <path
+        android:fillColor="#F4A3AE"
+        android:pathData="M73,122H80V129H73ZM136,122H143V129H136Z" />
+    <!-- 2x1 coral pixel cat smile -->
+    <path
+        android:fillColor="#EB8B6B"
+        android:pathData="M101,122H115V129H101Z" />
 </vector>

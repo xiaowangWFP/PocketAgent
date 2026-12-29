@@ -1,6 +1,8 @@
 package com.pocketagent.ui.theme
 
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.text.selection.LocalTextSelectionColors
+import androidx.compose.foundation.text.selection.TextSelectionColors
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
@@ -196,10 +198,18 @@ fun PocketAgentTheme(
 ) {
     val pocketColors = if (darkTheme) DarkPocketColors else LightPocketColors
     val colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme
+    val selectionColors = TextSelectionColors(
+        handleColor = pocketColors.accent,
+        backgroundColor = pocketColors.accent.copy(alpha = 0.28f)
+    )
     CompositionLocalProvider(LocalPocketColors provides pocketColors) {
         MaterialTheme(
-            colorScheme = colorScheme,
-            content = content
-        )
+            colorScheme = colorScheme
+        ) {
+            CompositionLocalProvider(
+                LocalTextSelectionColors provides selectionColors,
+                content = content
+            )
+        }
     }
 }

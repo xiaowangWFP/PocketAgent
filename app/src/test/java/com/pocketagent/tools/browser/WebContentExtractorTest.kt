@@ -1,6 +1,7 @@
 package com.pocketagent.tools.browser
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -72,5 +73,30 @@ class WebContentExtractorTest {
 
         assertNull(WebContentExtractor.detectBotChallenge("正常标题", "正常正文", "https://example.com"))
         assertNotNull(WebContentExtractor.detectBotChallenge("安全验证", "请拖动滑块完成拼图", "https://example.com"))
+    }
+
+    @Test
+    fun isBrowserErrorPage_detectsLoadErrorsAndErrorUrls() {
+        val normalPage = ExtractedWebPage(
+            url = "https://example.com/article",
+            title = "Normal Page",
+            text = "正文内容"
+        )
+        assertFalse(WebContentExtractor.isBrowserErrorPage(null, normalPage))
+        assertTrue(WebContentExtractor.isBrowserErrorPage("net::ERR_CONNECTION_RESET", normalPage))
+
+        val chromeErrPage = ExtractedWebPage(
+            url = "chrome-error://chromewebdata/",
+            title = "网页无法打开",
+            text = "net::ERR_CONNECTION_RESET"
+        )
+        assertTrue(WebContentExtractor.isBrowserErrorPage(null, chromeErrPage))
+
+        val blankErrPage = ExtractedWebPage(
+            url = "",
+            title = "",
+            text = "net::ERR_NAME_NOT_RESOLVED"
+        )
+        assertTrue(WebContentExtractor.isBrowserErrorPage(null, blankErrPage))
     }
 }

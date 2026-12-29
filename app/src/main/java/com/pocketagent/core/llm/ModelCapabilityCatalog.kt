@@ -393,7 +393,8 @@ object ModelCapabilityCatalog {
                 supportsVision = false,
                 supportsToolCalling = fallbackCapabilities.supportsToolCalling,
                 isKnownModel = true,
-                fromRemoteMetadata = false
+                fromRemoteMetadata = false,
+                supportsImageGeneration = false
             )
         }
 
@@ -418,8 +419,15 @@ object ModelCapabilityCatalog {
             ?: if (fallbackCapabilities.supportsVision) true
             else (matchedRule?.supportsVision ?: OpenAiCompatibleProvider.isLikelyVisionModel(modelId))
 
+        val supportsImageGeneration = remoteMeta?.supportsImageGeneration
+            ?: OpenAiCompatibleProvider.isLikelyImageGenerationModel(modelId)
+
         val supportsTools = remoteMeta?.supportsToolCalling ?: fallbackCapabilities.supportsToolCalling
-        val fromRemote = remoteContext != null || remoteEfforts != null || remoteMeta?.supportsReasoning != null
+        val fromRemote = remoteContext != null ||
+            remoteEfforts != null ||
+            remoteMeta?.supportsReasoning != null ||
+            remoteMeta?.supportsVision != null ||
+            remoteMeta?.supportsImageGeneration != null
 
         return ResolvedModelCapabilities(
             maxContextTokens = maxContextTokens,
@@ -427,7 +435,8 @@ object ModelCapabilityCatalog {
             supportsVision = supportsVision,
             supportsToolCalling = supportsTools,
             isKnownModel = matchedRule != null || fromRemote,
-            fromRemoteMetadata = fromRemote
+            fromRemoteMetadata = fromRemote,
+            supportsImageGeneration = supportsImageGeneration
         )
     }
 

@@ -408,6 +408,7 @@ class OpenAiCompatibleProvider(
                     supportsReasoning = prev.supportsReasoning ?: meta.supportsReasoning,
                     supportedReasoningEfforts = prev.supportedReasoningEfforts ?: meta.supportedReasoningEfforts,
                     supportsVision = prev.supportsVision ?: meta.supportsVision,
+                    supportsImageGeneration = prev.supportsImageGeneration ?: meta.supportsImageGeneration,
                     supportsToolCalling = prev.supportsToolCalling ?: meta.supportsToolCalling
                 )
             }
@@ -511,10 +512,24 @@ class OpenAiCompatibleProvider(
         }
 
         val inputModalities = archObj?.get("input_modalities") as? JsonArray
+        val outputModalities = archObj?.get("output_modalities") as? JsonArray
+        val modalityStr = (archObj?.get("modality") as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase()
+        val inputModalityPart = modalityStr?.takeIf { it.contains("->") }?.substringBefore("->")
+        val outputModalityPart = modalityStr?.takeIf { it.contains("->") }?.substringAfter("->")
+
         val supportsVision = extractBool(obj, "supports_vision", "vision")
             ?: extractBool(capObj, "vision", "supports_vision")
             ?: if (inputModalities != null) arrayHasAny(inputModalities, "image") else null
-            ?: if (capArray != null && arrayHasAny(capArray, "vision")) true else null
+            ?: inputModalityPart?.let { it.contains("image") }
+            ?: if (capArray != null && arrayHasAny(capArray, "vision", "image")) true else null
+
+        val supportsImageGeneration = extractBool(obj, "supports_image_generation", "image_generation")
+            ?: extractBool(capObj, "image_generation", "supports_image_generation")
+            ?: if (outputModalities != null) arrayHasAny(outputModalities, "image") else null
+            ?: outputModalityPart?.let { it.contains("image") }
+            ?: if (capArray != null && arrayHasAny(capArray, "image_generation")) true else null
+            ?: if (tagsArray != null && arrayHasAny(tagsArray, "image_generation", "text-to-image")) true else null
+            ?: if (featuresArray != null && arrayHasAny(featuresArray, "image_generation")) true else null
 
         val supportsTools = extractBool(obj, "supports_tools", "supports_tool_calling", "tool_calling")
             ?: extractBool(capObj, "tools", "tool_calling", "supports_tools")
@@ -527,6 +542,7 @@ class OpenAiCompatibleProvider(
             supportsReasoning = supportsReasoning,
             supportedReasoningEfforts = supportedEfforts,
             supportsVision = supportsVision,
+            supportsImageGeneration = supportsImageGeneration,
             supportsToolCalling = supportsTools,
             fetchedAt = fetchedAt
         )
@@ -654,34 +670,46 @@ class OpenAiCompatibleProvider(
         buildJsonObject {
             if (!useNativeTools && msg.role == "tool") {
                 put("role", "user")
-                put("content", "[工具结果 ${msg.toolName ?: ""}] ${msg.content}")
+                put("content", "[工具结果 ${msg.toolName ?: ""}] ${msg.content.ifBlank { "(无输出)" }}")
                 return@buildJsonObject
             }
             put("role", msg.role)
-            if (msg.role == "assistant" && !msg.toolCalls.isNullOrEmpty() && useNativeTools) {
-                if (msg.content.isEmpty()) {
-                    put("content", kotlinx.serialization.json.JsonNull)
-                } else {
-                    put("content", msg.content)
-                }
-                put(
-                    "tool_calls",
-                    buildJsonArray {
-                        for (tc in msg.toolCalls) {
-                            add(buildJsonObject {
-                                put("id", tc.id)
-                                put("type", "function")
-                                put(
-                                    "function",
-                                    buildJsonObject {
-                                        put("name", tc.name)
-                                        put("arguments", tc.argumentsJson)
-                                    }
-                                )
-                            })
-                        }
+            if (msg.role == "assistant" && !msg.toolCalls.isNullOrEmpty()) {
+                if (useNativeTools) {
+                    if (msg.content.isEmpty()) {
+                        put("content", kotlinx.serialization.json.JsonNull)
+                    } else {
+                        put("content", msg.content)
                     }
-                )
+                    put(
+                        "tool_calls",
+                        buildJsonArray {
+                            for (tc in msg.toolCalls) {
+                                add(buildJsonObject {
+                                    put("id", tc.id)
+                                    put("type", "function")
+                                    put(
+                                        "function",
+                                        buildJsonObject {
+                                            put("name", tc.name)
+                                            put("arguments", tc.argumentsJson)
+                                        }
+                                    )
+                                })
+                            }
+                        }
+                    )
+                } else {
+                    val callsSummary = msg.toolCalls.joinToString("; ") { tc ->
+                        "${tc.name}(${tc.argumentsJson.trim().take(200)})"
+                    }
+                    val serialized = if (msg.content.isNotBlank()) {
+                        "${msg.content}\n[已调用工具：$callsSummary]"
+                    } else {
+                        "[已调用工具：$callsSummary]"
+                    }
+                    put("content", serialized)
+                }
             } else if (msg.role == "user" && !msg.imageBase64List.isNullOrEmpty()) {
                 put(
                     "content",
@@ -706,7 +734,12 @@ class OpenAiCompatibleProvider(
                     }
                 )
             } else {
-                put("content", msg.content)
+                val safeContent = if (msg.content.isEmpty() && msg.role != "system") {
+                    if (msg.role == "tool") "(无输出)" else "（空）"
+                } else {
+                    msg.content
+                }
+                put("content", safeContent)
                 if (msg.role == "tool" && !msg.toolCallId.isNullOrBlank()) {
                     put("tool_call_id", msg.toolCallId)
                     if (!msg.toolName.isNullOrBlank()) {
@@ -732,10 +765,23 @@ class OpenAiCompatibleProvider(
             "pixtral", "internvl", "omni", "vision", "-vl", "_vl"
         )
 
+        private val IMAGE_GEN_MODEL_TOKENS = listOf(
+            "dall-e", "gpt-image", "imagen", "flux", "sdxl",
+            "stable-diffusion", "midjourney", "ideogram", "kolors",
+            "hunyuan-image", "cogview", "wanx", "seedream", "qwen-image",
+            "-image", "_image"
+        )
+
         fun isLikelyVisionModel(modelId: String): Boolean {
             val lower = modelId.trim().lowercase()
             if (lower.isEmpty()) return false
             return VISION_MODEL_TOKENS.any { lower.contains(it) }
+        }
+
+        fun isLikelyImageGenerationModel(modelId: String): Boolean {
+            val lower = modelId.trim().lowercase()
+            if (lower.isEmpty()) return false
+            return IMAGE_GEN_MODEL_TOKENS.any { lower.contains(it) }
         }
 
         internal fun shouldRetryWithoutReasoningEffort(httpCode: Int?, body: String?): Boolean {

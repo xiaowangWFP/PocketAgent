@@ -94,4 +94,21 @@ class OfficeXmlParserTest {
         assertTrue(content == "你好世界")
         assertTrue(OfficeXmlParser.extractZipEntryText(archive.toByteArray().inputStream(), "../evil.txt") == null)
     }
+
+    @Test
+    fun extractZipEntryText_readsBoundedPrefixFromLargeArchiveEntry() {
+        val jar = ByteArrayOutputStream()
+        val bigText = "A".repeat(20_000)
+        ZipOutputStream(jar).use { zip ->
+            zip.putNextEntry(ZipEntry("index-v1.json"))
+            zip.write(bigText.toByteArray(Charsets.UTF_8))
+            zip.closeEntry()
+        }
+        val extracted = OfficeXmlParser.extractZipEntryText(
+            inputStream = jar.toByteArray().inputStream(),
+            entryName = "index-v1.json",
+            maxChars = 1_500
+        )
+        assertTrue(extracted != null && extracted.length == 1_500)
+    }
 }

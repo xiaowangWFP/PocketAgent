@@ -83,8 +83,19 @@ class AgentRuntimeTest {
             config = AgentRunConfig(maxSteps = 10, repeatCallThreshold = 3)
         )
         val events = runtime.run(provider, "sys", emptyList(), "go").toList()
-        val err = events.filterIsInstance<AgentEvent.RunError>().single()
-        assertEquals("LOOP_BREAKER", err.code)
+        assertTrue(events.none { it is AgentEvent.RunError })
+        val completed = events.filterIsInstance<AgentEvent.RunCompleted>().single()
+        assertEquals("LOOP_BREAKER", completed.uiMetadata["stopReason"])
+        assertTrue(completed.finalText.isNotBlank())
+        val expectedToolIds = completed.conversationDelta
+            .flatMap { it.toolCalls.orEmpty() }
+            .map { it.id }
+            .toSet()
+        val actualToolIds = completed.conversationDelta
+            .filter { it.role == "tool" }
+            .mapNotNull { it.toolCallId }
+            .toSet()
+        assertEquals(expectedToolIds, actualToolIds)
     }
 
     @Test
@@ -99,11 +110,22 @@ class AgentRuntimeTest {
         val runtime = AgentRuntime(
             toolRegistry = ToolRegistry(listOf(DummyTool("ping", RiskLevel.READ_ONLY) { _, _ -> ToolResult(true, "ok") })),
             safetyGuard = SafetyGuard(),
-            config = AgentRunConfig(maxSteps = 3, repeatCallThreshold = 5)
+            config = AgentRunConfig(maxSteps = 3, graceSteps = 0, repeatCallThreshold = 5)
         )
         val events = runtime.run(provider, "sys", emptyList(), "go").toList()
-        val err = events.filterIsInstance<AgentEvent.RunError>().single()
-        assertEquals("MAX_STEPS", err.code)
+        assertTrue(events.none { it is AgentEvent.RunError })
+        val completed = events.filterIsInstance<AgentEvent.RunCompleted>().single()
+        assertEquals("MAX_STEPS", completed.uiMetadata["stopReason"])
+        assertTrue(completed.finalText.isNotBlank())
+        val expectedToolIds = completed.conversationDelta
+            .flatMap { it.toolCalls.orEmpty() }
+            .map { it.id }
+            .toSet()
+        val actualToolIds = completed.conversationDelta
+            .filter { it.role == "tool" }
+            .mapNotNull { it.toolCallId }
+            .toSet()
+        assertEquals(expectedToolIds, actualToolIds)
     }
 
     @Test
@@ -217,15 +239,17 @@ class AgentRuntimeTest {
         val runtime = AgentRuntime(
             toolRegistry = ToolRegistry(listOf(DummyTool("ping", RiskLevel.READ_ONLY) { _, _ -> ToolResult(true, "ok") })),
             safetyGuard = SafetyGuard(),
-            config = AgentRunConfig(maxSteps = 3, repeatCallThreshold = 5),
+            config = AgentRunConfig(maxSteps = 3, graceSteps = 0, repeatCallThreshold = 5),
             maxStepsProvider = { 12 }
         )
         val events = runtime.run(provider, "sys", emptyList(), "go").toList()
         val finishedCount = events.filterIsInstance<AgentEvent.ToolFinished>().size
         assertEquals(12, finishedCount)
-        val err = events.filterIsInstance<AgentEvent.RunError>().single()
-        assertEquals("MAX_STEPS", err.code)
-        assertTrue(err.message.contains("12 步"))
+        assertTrue(events.none { it is AgentEvent.RunError })
+        val completed = events.filterIsInstance<AgentEvent.RunCompleted>().single()
+        assertEquals("MAX_STEPS", completed.uiMetadata["stopReason"])
+        assertTrue(completed.uiMetadata["stopReasonMessage"].orEmpty().contains("12 步"))
+        assertTrue(completed.finalText.isNotBlank())
     }
 
     @Test
@@ -555,7 +579,10 @@ class AgentRuntimeTest {
         )
         val breakEvents = runtime.run(fiveTimesProvider, "sys", emptyList(), "go").toList()
         assertEquals(4, breakEvents.filterIsInstance<AgentEvent.ToolFinished>().size)
-        assertEquals("LOOP_BREAKER", breakEvents.filterIsInstance<AgentEvent.RunError>().single().code)
+        assertTrue(breakEvents.none { it is AgentEvent.RunError })
+        val breakCompleted = breakEvents.filterIsInstance<AgentEvent.RunCompleted>().single()
+        assertEquals("LOOP_BREAKER", breakCompleted.uiMetadata["stopReason"])
+        assertTrue(breakCompleted.finalText.isNotBlank())
     }
 
     @Test
@@ -594,9 +621,11 @@ class AgentRuntimeTest {
         val runtime = AgentRuntime(ToolRegistry(listOf(failingTool)), SafetyGuard())
         val breakEvents = runtime.run(FakeProvider(fiveFailScript), "sys", emptyList(), "go").toList()
         assertEquals(5, breakEvents.filterIsInstance<AgentEvent.ToolFinished>().size)
-        val err = breakEvents.filterIsInstance<AgentEvent.RunError>().single()
-        assertEquals("LOOP_BREAKER", err.code)
-        assertTrue(err.message.contains("报错"))
+        assertTrue(breakEvents.none { it is AgentEvent.RunError })
+        val breakCompleted = breakEvents.filterIsInstance<AgentEvent.RunCompleted>().single()
+        assertEquals("LOOP_BREAKER", breakCompleted.uiMetadata["stopReason"])
+        assertTrue(breakCompleted.uiMetadata["stopReasonMessage"].orEmpty().contains("报错"))
+        assertTrue(breakCompleted.finalText.isNotBlank())
 
         var stepCounter = 0
         val recoverTool = DummyTool("flaky", RiskLevel.READ_ONLY) { _, _ ->
@@ -610,5 +639,502 @@ class AgentRuntimeTest {
         val okEvents = recoverRuntime.run(FakeProvider(recoverScript), "sys", emptyList(), "go").toList()
         assertTrue(okEvents.none { it is AgentEvent.RunError })
         assertEquals("done", okEvents.filterIsInstance<AgentEvent.RunCompleted>().single().finalText)
+    }
+
+    @Test
+    fun toolAttachedImages_deliveredToLlmButExcludedFromPersistedDelta() = runTest {
+        val seenMessagesPerTurn = mutableListOf<List<AgentMessage>>()
+        val provider = object : LlmProvider {
+            private var callCount = 0
+            override val profile = ModelProfile(
+                id = "vision",
+                name = "Vision",
+                type = ProviderType.OPENAI_COMPATIBLE,
+                baseUrl = "http://localhost",
+                modelId = "vision-1",
+                capabilities = ModelCapabilities(supportsToolCalling = true, supportsVision = true, maxContextTokens = 64_000)
+            )
+            override fun streamChat(
+                messages: List<AgentMessage>,
+                tools: List<ToolDefinition>,
+                reasoningEffort: String?
+            ): Flow<LlmStreamEvent> = flow {
+                seenMessagesPerTurn += messages.toList()
+                if (callCount++ == 0) {
+                    emit(LlmStreamEvent.ToolCallCompleted(listOf(ToolCallRequest("img1", "snap", "{}"))))
+                    emit(LlmStreamEvent.Done)
+                } else {
+                    emit(LlmStreamEvent.TextDelta("已直接看到画面"))
+                    emit(LlmStreamEvent.Done)
+                }
+            }
+            override suspend fun testConnection() = ConnectionTestResult(true, 1L, "ok")
+        }
+        val snapTool = DummyTool("snap", RiskLevel.READ_ONLY) { _, _ ->
+            ToolResult(
+                success = true,
+                content = "[已附带画面]",
+                attachedImagesBase64 = listOf("BASE64_FRAME_1")
+            )
+        }
+        val runtime = AgentRuntime(ToolRegistry(listOf(snapTool)), SafetyGuard())
+        val completed = runtime.run(provider, "sys", emptyList(), "看屏幕")
+            .toList()
+            .filterIsInstance<AgentEvent.RunCompleted>()
+            .single()
+
+        assertEquals(2, seenMessagesPerTurn.size)
+        val secondTurnMsgs = seenMessagesPerTurn[1]
+        val toolMsgIdx = secondTurnMsgs.indexOfFirst { it.toolCallId == "img1" }
+        val attachMsgIdx = secondTurnMsgs.indexOfFirst { it.isToolAttachment }
+        assertTrue(toolMsgIdx >= 0 && attachMsgIdx == toolMsgIdx + 1)
+        assertEquals(listOf("BASE64_FRAME_1"), secondTurnMsgs[attachMsgIdx].imageBase64List)
+
+        assertTrue(completed.conversationDelta.none { it.isToolAttachment })
+        assertEquals("已直接看到画面", completed.finalText)
+    }
+
+    @Test
+    fun toolAttachedImages_http400TriggersStripAndPlainTextRetry() = runTest {
+        val seenMessagesPerTurn = mutableListOf<List<AgentMessage>>()
+        val provider = object : LlmProvider {
+            private var callCount = 0
+            override val profile = ModelProfile(
+                id = "relay",
+                name = "Relay",
+                type = ProviderType.OPENAI_COMPATIBLE,
+                baseUrl = "http://localhost",
+                modelId = "relay-1",
+                capabilities = ModelCapabilities(supportsToolCalling = true, supportsVision = true, maxContextTokens = 64_000)
+            )
+            override fun streamChat(
+                messages: List<AgentMessage>,
+                tools: List<ToolDefinition>,
+                reasoningEffort: String?
+            ): Flow<LlmStreamEvent> = flow {
+                seenMessagesPerTurn += messages.toList()
+                when (callCount++) {
+                    0 -> {
+                        emit(LlmStreamEvent.ToolCallCompleted(listOf(ToolCallRequest("img1", "snap", "{}"))))
+                        emit(LlmStreamEvent.Done)
+                    }
+                    1 -> {
+                        emit(LlmStreamEvent.Error("HTTP_400", "image_url not supported", retryable = false))
+                    }
+                    else -> {
+                        emit(LlmStreamEvent.TextDelta("已降级纯文本继续"))
+                        emit(LlmStreamEvent.Done)
+                    }
+                }
+            }
+            override suspend fun testConnection() = ConnectionTestResult(true, 1L, "ok")
+        }
+        val snapTool = DummyTool("snap", RiskLevel.READ_ONLY) { _, _ ->
+            ToolResult(
+                success = true,
+                content = "[已附带画面]",
+                attachedImagesBase64 = listOf("BASE64_FRAME_1")
+            )
+        }
+        val runtime = AgentRuntime(ToolRegistry(listOf(snapTool)), SafetyGuard())
+        val events = runtime.run(provider, "sys", emptyList(), "看屏幕").toList()
+        assertTrue(events.none { it is AgentEvent.RunError })
+        val completed = events.filterIsInstance<AgentEvent.RunCompleted>().single()
+        assertEquals("已降级纯文本继续", completed.finalText)
+
+        assertEquals(3, seenMessagesPerTurn.size)
+        val firstAttemptAttach = seenMessagesPerTurn[1].first { it.isToolAttachment }
+        assertEquals(listOf("BASE64_FRAME_1"), firstAttemptAttach.imageBase64List)
+        val retryAttach = seenMessagesPerTurn[2].first { it.isToolAttachment }
+        assertEquals(null, retryAttach.imageBase64List)
+        assertTrue(retryAttach.content.contains("纯文本模式"))
+    }
+
+    @Test
+    fun runCompleted_recordsModelNameAndReasoningEffort() = runTest {
+        var receivedOnlineProfile: ModelProfile? = null
+        val onlineProvider = object : LlmProvider {
+            override val profile = ModelProfile(
+                id = "online_1",
+                name = "DeepSeek API",
+                type = ProviderType.OPENAI_COMPATIBLE,
+                baseUrl = "https://api.deepseek.com/v1",
+                modelId = "deepseek-reasoner"
+            )
+            override fun streamChat(
+                messages: List<AgentMessage>,
+                tools: List<ToolDefinition>,
+                reasoningEffort: String?
+            ): Flow<LlmStreamEvent> = flow {
+                emit(LlmStreamEvent.TextDelta("完成"))
+                emit(LlmStreamEvent.Done)
+            }
+            override suspend fun testConnection() = ConnectionTestResult(true, 1L, "ok")
+        }
+        val onlineRuntime = AgentRuntime(
+            toolRegistry = ToolRegistry(emptyList()),
+            safetyGuard = SafetyGuard(),
+            reasoningEffortProvider = { p ->
+                receivedOnlineProfile = p
+                "high"
+            }
+        )
+        val onlineCompleted = onlineRuntime.run(onlineProvider, "sys", emptyList(), "hi")
+            .toList()
+            .filterIsInstance<AgentEvent.RunCompleted>()
+            .single()
+        assertEquals(onlineProvider.profile, receivedOnlineProfile)
+        assertEquals("deepseek-reasoner", onlineCompleted.uiMetadata["modelName"])
+        assertEquals("high", onlineCompleted.uiMetadata["reasoningEffort"])
+
+        var receivedLocalProfile: ModelProfile? = null
+        val localProvider = object : LlmProvider {
+            override val profile = ModelProfile(
+                id = "local_1",
+                name = "端侧小模型",
+                type = ProviderType.LOCAL_ON_DEVICE,
+                modelId = "qwen-local"
+            )
+            override fun streamChat(
+                messages: List<AgentMessage>,
+                tools: List<ToolDefinition>,
+                reasoningEffort: String?
+            ): Flow<LlmStreamEvent> = flow {
+                emit(LlmStreamEvent.TextDelta("本地完成"))
+                emit(LlmStreamEvent.Done)
+            }
+            override suspend fun testConnection() = ConnectionTestResult(true, 1L, "ok")
+        }
+        val localRuntime = AgentRuntime(
+            toolRegistry = ToolRegistry(emptyList()),
+            safetyGuard = SafetyGuard(),
+            reasoningEffortProvider = { p ->
+                receivedLocalProfile = p
+                null
+            }
+        )
+        val localCompleted = localRuntime.run(localProvider, "sys", emptyList(), "hi")
+            .toList()
+            .filterIsInstance<AgentEvent.RunCompleted>()
+            .single()
+        assertEquals(localProvider.profile, receivedLocalProfile)
+        assertEquals("端侧小模型", localCompleted.uiMetadata["modelName"])
+        assertEquals("none", localCompleted.uiMetadata["reasoningEffort"])
+    }
+
+    @Test
+    fun maxSteps_requestsToollessWrapUpReportAndPreservesConversationDelta() = runTest {
+        val capturedToolsPerCall = mutableListOf<List<ToolDefinition>>()
+        val capturedMessagesPerCall = mutableListOf<List<AgentMessage>>()
+        var turn = 0
+        val provider = object : LlmProvider {
+            override val profile = ModelProfile(
+                id = "wrap",
+                name = "Wrap",
+                type = ProviderType.OPENAI_COMPATIBLE,
+                baseUrl = "http://localhost",
+                modelId = "wrap-model"
+            )
+            override fun streamChat(
+                messages: List<AgentMessage>,
+                tools: List<ToolDefinition>,
+                reasoningEffort: String?
+            ): Flow<LlmStreamEvent> = flow {
+                capturedToolsPerCall += tools.toList()
+                capturedMessagesPerCall += messages.toList()
+                when (turn++) {
+                    0 -> emit(LlmStreamEvent.ToolCallCompleted(listOf(ToolCallRequest("s1", "ping", """{"i":1}"""))))
+                    1 -> emit(LlmStreamEvent.ToolCallCompleted(listOf(ToolCallRequest("s2", "ping", """{"i":2}"""))))
+                    else -> emit(LlmStreamEvent.TextDelta("已完成前两步探测，因步数上限暂停，建议下一步检查网络。"))
+                }
+                emit(LlmStreamEvent.Done)
+            }
+            override suspend fun testConnection() = ConnectionTestResult(true, 1L, "ok")
+        }
+        val runtime = AgentRuntime(
+            toolRegistry = ToolRegistry(listOf(DummyTool("ping", RiskLevel.READ_ONLY) { _, _ -> ToolResult(true, "pong") })),
+            safetyGuard = SafetyGuard(),
+            config = AgentRunConfig(maxSteps = 2, repeatCallThreshold = 5)
+        )
+        val events = runtime.run(provider, "sys", emptyList(), "go").toList()
+        assertTrue(events.none { it is AgentEvent.RunError })
+        val completed = events.filterIsInstance<AgentEvent.RunCompleted>().single()
+        assertEquals("MAX_STEPS", completed.uiMetadata["stopReason"])
+        assertEquals("已完成前两步探测，因步数上限暂停，建议下一步检查网络。", completed.finalText)
+        assertEquals(3, capturedToolsPerCall.size)
+        assertTrue(capturedToolsPerCall[0].isNotEmpty())
+        assertTrue(capturedToolsPerCall[1].isNotEmpty())
+        assertTrue(capturedToolsPerCall[2].isNotEmpty())
+        assertTrue(capturedMessagesPerCall[2].last().role == "user")
+        assertTrue(capturedMessagesPerCall[2].last().content.contains("步数上限"))
+
+        val delta = completed.conversationDelta
+        assertTrue(delta.none { it.role == "user" && it.content.contains("工具调用已暂停，本轮请勿再调用任何工具") })
+        assertEquals(2, delta.count { it.role == "tool" })
+        assertEquals("assistant", delta.last().role)
+        assertEquals("已完成前两步探测，因步数上限暂停，建议下一步检查网络。", delta.last().content)
+    }
+
+    @Test
+    fun maxSteps_whenModelTriesToolCallDuringWrapUp_fallsBackToToollessCall() = runTest {
+        val capturedToolsPerCall = mutableListOf<List<ToolDefinition>>()
+        var turn = 0
+        val provider = object : LlmProvider {
+            override val profile = ModelProfile(
+                id = "wrap2",
+                name = "Wrap2",
+                type = ProviderType.OPENAI_COMPATIBLE,
+                baseUrl = "http://localhost",
+                modelId = "wrap-model-2"
+            )
+            override fun streamChat(
+                messages: List<AgentMessage>,
+                tools: List<ToolDefinition>,
+                reasoningEffort: String?
+            ): Flow<LlmStreamEvent> = flow {
+                capturedToolsPerCall += tools.toList()
+                when (turn++) {
+                    0 -> emit(LlmStreamEvent.ToolCallCompleted(listOf(ToolCallRequest("s1", "ping", """{"i":1}"""))))
+                    // Attempt 1 ignores no-tool prompt and emits another tool call with no text
+                    1 -> emit(LlmStreamEvent.ToolCallCompleted(listOf(ToolCallRequest("s2", "ping", """{"i":2}"""))))
+                    // Attempt 2 runs with emptyList() and returns real summary text
+                    else -> emit(LlmStreamEvent.TextDelta("已强制无工具收尾：第 1 步完成，因达到上限暂停。"))
+                }
+                emit(LlmStreamEvent.Done)
+            }
+            override suspend fun testConnection() = ConnectionTestResult(true, 1L, "ok")
+        }
+        val runtime = AgentRuntime(
+            toolRegistry = ToolRegistry(listOf(DummyTool("ping", RiskLevel.READ_ONLY) { _, _ -> ToolResult(true, "pong") })),
+            safetyGuard = SafetyGuard(),
+            config = AgentRunConfig(maxSteps = 1, repeatCallThreshold = 5)
+        )
+        val events = runtime.run(provider, "sys", emptyList(), "go").toList()
+        assertTrue(events.none { it is AgentEvent.RunError })
+        val completed = events.filterIsInstance<AgentEvent.RunCompleted>().single()
+        assertEquals("MAX_STEPS", completed.uiMetadata["stopReason"])
+        assertEquals("已强制无工具收尾：第 1 步完成，因达到上限暂停。", completed.finalText)
+        assertEquals(3, capturedToolsPerCall.size)
+        assertTrue(capturedToolsPerCall[0].isNotEmpty())
+        assertTrue(capturedToolsPerCall[1].isNotEmpty())
+        assertTrue(capturedToolsPerCall[2].isEmpty())
+    }
+
+    @Test
+    fun circuitBreaker_midBatchFailureBalancesAllToolCallsBeforeWrapUp() = runTest {
+        val capturedMessagesPerCall = mutableListOf<List<AgentMessage>>()
+        var turn = 0
+        val provider = object : LlmProvider {
+            override val profile = ModelProfile(
+                id = "batch",
+                name = "Batch",
+                type = ProviderType.OPENAI_COMPATIBLE,
+                baseUrl = "http://localhost",
+                modelId = "batch-model"
+            )
+            override fun streamChat(
+                messages: List<AgentMessage>,
+                tools: List<ToolDefinition>,
+                reasoningEffort: String?
+            ): Flow<LlmStreamEvent> = flow {
+                capturedMessagesPerCall += messages.toList()
+                if (turn++ == 0) {
+                    emit(
+                        LlmStreamEvent.ToolCallCompleted(
+                            listOf(
+                                ToolCallRequest("b1", "fail_write", """{"i":1}"""),
+                                ToolCallRequest("b2", "fail_write", """{"i":2}"""),
+                                ToolCallRequest("b3", "fail_write", """{"i":3}""")
+                            )
+                        )
+                    )
+                } else {
+                    emit(LlmStreamEvent.TextDelta("连续报错已暂停，已保留执行记录。"))
+                }
+                emit(LlmStreamEvent.Done)
+            }
+            override suspend fun testConnection() = ConnectionTestResult(true, 1L, "ok")
+        }
+        val failingWriteTool = DummyTool("fail_write", RiskLevel.SAFE_WRITE) { _, _ ->
+            ToolResult(false, "boom")
+        }
+        val runtime = AgentRuntime(
+            toolRegistry = ToolRegistry(listOf(failingWriteTool)),
+            safetyGuard = SafetyGuard(),
+            autoApproveSafeWriteProvider = { true },
+            config = AgentRunConfig(maxSteps = 5, consecutiveErrorThreshold = 2)
+        )
+        val events = runtime.run(provider, "sys", emptyList(), "go").toList()
+        assertTrue(events.none { it is AgentEvent.RunError })
+        val completed = events.filterIsInstance<AgentEvent.RunCompleted>().single()
+        assertEquals("LOOP_BREAKER", completed.uiMetadata["stopReason"])
+        assertEquals("连续报错已暂停，已保留执行记录。", completed.finalText)
+
+        // All 3 tool call IDs must have matching role="tool" messages in both wrap-up input and persisted delta
+        val expectedIds = setOf("b1", "b2", "b3")
+        val wrapUpToolIds = capturedMessagesPerCall[1]
+            .filter { it.role == "tool" }
+            .mapNotNull { it.toolCallId }
+            .toSet()
+        assertEquals(expectedIds, wrapUpToolIds)
+        val deltaToolIds = completed.conversationDelta
+            .filter { it.role == "tool" }
+            .mapNotNull { it.toolCallId }
+            .toSet()
+        assertEquals(expectedIds, deltaToolIds)
+    }
+
+    @Test
+    fun graceSteps_allowsFinishingTaskJustPastMaxStepsWhenMakingProgress() = runTest {
+        val capturedMessagesPerCall = mutableListOf<List<AgentMessage>>()
+        var turn = 0
+        val provider = object : LlmProvider {
+            override val profile = ModelProfile(
+                id = "grace1",
+                name = "Grace1",
+                type = ProviderType.OPENAI_COMPATIBLE,
+                baseUrl = "http://localhost",
+                modelId = "grace-model"
+            )
+            override fun streamChat(
+                messages: List<AgentMessage>,
+                tools: List<ToolDefinition>,
+                reasoningEffort: String?
+            ): Flow<LlmStreamEvent> = flow {
+                capturedMessagesPerCall += messages.toList()
+                val current = turn++
+                if (current < 5) {
+                    emit(LlmStreamEvent.ToolCallCompleted(listOf(ToolCallRequest("g$current", "ping", """{"i":$current}"""))))
+                } else {
+                    emit(LlmStreamEvent.TextDelta("宽限内顺利完成全部步骤！"))
+                }
+                emit(LlmStreamEvent.Done)
+            }
+            override suspend fun testConnection() = ConnectionTestResult(true, 1L, "ok")
+        }
+        val runtime = AgentRuntime(
+            toolRegistry = ToolRegistry(listOf(DummyTool("ping", RiskLevel.READ_ONLY) { _, _ -> ToolResult(true, "ok") })),
+            safetyGuard = SafetyGuard(),
+            config = AgentRunConfig(maxSteps = 4, graceSteps = 3, repeatCallThreshold = 5)
+        )
+        val events = runtime.run(provider, "sys", emptyList(), "go").toList()
+        assertTrue(events.none { it is AgentEvent.RunError })
+        val completed = events.filterIsInstance<AgentEvent.RunCompleted>().single()
+        assertEquals(null, completed.uiMetadata["stopReason"])
+        assertEquals("宽限内顺利完成全部步骤！", completed.finalText)
+        assertEquals(6, capturedMessagesPerCall.size)
+        // Step 3 (index 2) has 2 base steps remaining (4 - 3 + 1 == 2)
+        assertTrue(capturedMessagesPerCall[2].last().content.contains("步数提醒"))
+        // Steps 5 and 6 (indices 4 and 5) receive grace nudges
+        assertTrue(capturedMessagesPerCall[4].last().content.contains("额外宽限第 1/3 步"))
+        assertTrue(capturedMessagesPerCall[5].last().content.contains("额外宽限第 2/3 步"))
+        // None of the transient nudges may be persisted in conversationDelta
+        assertTrue(completed.conversationDelta.none { it.content.contains("步数提醒") || it.content.contains("系统宽限提示") })
+    }
+
+    @Test
+    fun graceSteps_doesNotExtendWhenLastBaseStepFails() = runTest {
+        var callCount = 0
+        val tool = DummyTool("step_tool", RiskLevel.READ_ONLY) { _, _ ->
+            callCount++
+            if (callCount == 3) ToolResult(false, "network reset") else ToolResult(true, "ok")
+        }
+        val script = (1..8).map { idx ->
+            listOf(LlmStreamEvent.ToolCallCompleted(listOf(ToolCallRequest("f$idx", "step_tool", """{"i":$idx}"""))), LlmStreamEvent.Done)
+        }
+        val runtime = AgentRuntime(
+            toolRegistry = ToolRegistry(listOf(tool)),
+            safetyGuard = SafetyGuard(),
+            config = AgentRunConfig(maxSteps = 3, graceSteps = 3, repeatCallThreshold = 5)
+        )
+        val events = runtime.run(FakeProvider(script), "sys", emptyList(), "go").toList()
+        assertEquals(3, callCount)
+        val completed = events.filterIsInstance<AgentEvent.RunCompleted>().single()
+        assertEquals("MAX_STEPS", completed.uiMetadata["stopReason"])
+        assertTrue(!completed.uiMetadata["stopReasonMessage"].orEmpty().contains("额外宽限"))
+    }
+
+    @Test
+    fun graceSteps_stopsImmediatelyIfGraceStepFails() = runTest {
+        var callCount = 0
+        val tool = DummyTool("step_tool", RiskLevel.READ_ONLY) { _, _ ->
+            callCount++
+            if (callCount == 4) ToolResult(false, "failed on grace") else ToolResult(true, "ok")
+        }
+        val script = (1..8).map { idx ->
+            listOf(LlmStreamEvent.ToolCallCompleted(listOf(ToolCallRequest("gf$idx", "step_tool", """{"i":$idx}"""))), LlmStreamEvent.Done)
+        }
+        val runtime = AgentRuntime(
+            toolRegistry = ToolRegistry(listOf(tool)),
+            safetyGuard = SafetyGuard(),
+            config = AgentRunConfig(maxSteps = 3, graceSteps = 3, repeatCallThreshold = 5)
+        )
+        val events = runtime.run(FakeProvider(script), "sys", emptyList(), "go").toList()
+        assertEquals(4, callCount)
+        val completed = events.filterIsInstance<AgentEvent.RunCompleted>().single()
+        assertEquals("MAX_STEPS", completed.uiMetadata["stopReason"])
+        assertTrue(completed.uiMetadata["stopReasonMessage"].orEmpty().contains("额外宽限 1 步"))
+    }
+
+    @Test
+    fun graceSteps_capsAtConfiguredGraceBudgetAndReports() = runTest {
+        var callCount = 0
+        val tool = DummyTool("step_tool", RiskLevel.READ_ONLY) { _, _ ->
+            callCount++
+            ToolResult(true, "ok")
+        }
+        val script = (1..10).map { idx ->
+            listOf(LlmStreamEvent.ToolCallCompleted(listOf(ToolCallRequest("gc$idx", "step_tool", """{"i":$idx}"""))), LlmStreamEvent.Done)
+        }
+        val runtime = AgentRuntime(
+            toolRegistry = ToolRegistry(listOf(tool)),
+            safetyGuard = SafetyGuard(),
+            config = AgentRunConfig(maxSteps = 3, graceSteps = 2, repeatCallThreshold = 5)
+        )
+        val events = runtime.run(FakeProvider(script), "sys", emptyList(), "go").toList()
+        assertEquals(5, callCount)
+        val completed = events.filterIsInstance<AgentEvent.RunCompleted>().single()
+        assertEquals("MAX_STEPS", completed.uiMetadata["stopReason"])
+        assertTrue(completed.uiMetadata["stopReasonMessage"].orEmpty().contains("额外宽限 2 步"))
+    }
+
+    @Test
+    fun toolExecutionTimeoutOverride_andLiveProgressReporting_workEndToEnd() = runTest {
+        val progressLog = mutableListOf<String>()
+        val slowProgressTool = object : AgentTool {
+            override val name = "slow_dl"
+            override val description = "slow download with progress"
+            override val riskLevel = RiskLevel.READ_ONLY
+            override val parametersSchema: JsonObject = buildJsonObject { put("type", "object") }
+            override fun executionTimeoutMs(args: JsonObject, defaultTimeoutMs: Long): Long = 5_000L
+            override suspend fun execute(args: JsonObject, approvedSelection: Set<String>?): ToolResult {
+                com.pocketagent.tools.reportToolProgress("正在下载 50%…")
+                kotlinx.coroutines.delay(2_000L)
+                com.pocketagent.tools.reportToolProgress("下载完成")
+                return ToolResult(true, "file ready")
+            }
+        }
+        val provider = FakeProvider(
+            listOf(
+                listOf(LlmStreamEvent.ToolCallCompleted(listOf(ToolCallRequest("d1", "slow_dl", "{}"))), LlmStreamEvent.Done),
+                listOf(LlmStreamEvent.TextDelta("已收到完整文件"), LlmStreamEvent.Done)
+            )
+        )
+        val runtime = AgentRuntime(
+            toolRegistry = ToolRegistry(listOf(slowProgressTool)),
+            safetyGuard = SafetyGuard(),
+            config = AgentRunConfig(toolTimeoutMs = 1_000L)
+        )
+        val events = runtime.run(
+            provider = provider,
+            systemPrompt = "sys",
+            historyMessages = emptyList(),
+            userInput = "下载",
+            onToolProgress = { progressLog += it }
+        ).toList()
+        assertTrue(events.none { it is AgentEvent.RunError })
+        val completed = events.filterIsInstance<AgentEvent.RunCompleted>().single()
+        assertEquals("已收到完整文件", completed.finalText)
+        assertEquals(listOf("正在下载 50%…", "下载完成"), progressLog)
     }
 }

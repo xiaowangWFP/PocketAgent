@@ -120,7 +120,8 @@ object OfficeXmlParser {
                         "xlsx" -> extractXlsxText(NonClosingInputStream(zip), maxChars)
                         "pptx" -> extractPptxText(NonClosingInputStream(zip), maxChars)
                         else -> {
-                            val bytes = zip.readBytes()
+                            val maxBytes = (maxChars.coerceAtLeast(1_000) * 4).coerceAtMost(2 * 1024 * 1024)
+                            val bytes = readBoundedBytes(zip, maxBytes)
                             String(bytes, Charsets.UTF_8).take(maxChars)
                         }
                     }
@@ -295,6 +296,20 @@ object OfficeXmlParser {
             out.append(text, 0, remaining)
             throw StopParsingException()
         }
+    }
+
+    private fun readBoundedBytes(input: InputStream, maxBytes: Int): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(8 * 1024)
+        var total = 0
+        while (total < maxBytes) {
+            val toRead = minOf(buf.size, maxBytes - total)
+            val n = input.read(buf, 0, toRead)
+            if (n <= 0) break
+            out.write(buf, 0, n)
+            total += n
+        }
+        return out.toByteArray()
     }
 
     private class NonClosingInputStream(private val delegate: InputStream) : InputStream() {

@@ -122,7 +122,8 @@ class OcrImageTool(
                 }
 
                 // 3. Optional Vision API fallback when ML Kit returned blank/failed
-                if (activeProfile != null && activeProfile.capabilities.supportsVision && provider != null) {
+                val supportsVision = activeProfile?.let { modelRouter.resolveCapabilities(it).supportsVision } == true
+                if (activeProfile != null && supportsVision && provider != null) {
                     val b64 = encodeResizedJpegBase64(file)
                     if (b64 != null) {
                         val ocrRes = provider.describeImage(

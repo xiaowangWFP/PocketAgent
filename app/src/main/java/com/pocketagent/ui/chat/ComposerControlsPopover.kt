@@ -150,6 +150,21 @@ internal fun supportedReasoningStops(supportedEfforts: List<String>): List<Reaso
 internal fun reasoningShortLabel(effort: String): String =
     ReasoningStops.firstOrNull { it.value == effort }?.shortLabel ?: "Medium"
 
+internal fun formatReasoningEffortLabel(effort: String?): String {
+    val normalized = effort?.trim()?.lowercase().orEmpty()
+    if (normalized.isEmpty() || normalized == AppSettingsPrefs.REASONING_NONE || normalized == "off") {
+        return "Off"
+    }
+    return ReasoningStops.firstOrNull { it.value == normalized }?.shortLabel ?: normalized
+}
+
+internal fun formatMessageModelTag(modelName: String?, reasoningEffort: String?): String? {
+    val cleanModel = modelName?.trim().orEmpty()
+    if (cleanModel.isEmpty()) return null
+    val thinkLabel = formatReasoningEffortLabel(reasoningEffort)
+    return "使用了 $cleanModel 模型，思考强度 $thinkLabel"
+}
+
 internal fun reasoningHeaderLabel(effort: String): String =
     ReasoningStops.firstOrNull { it.value == effort }?.headerLabel ?: "Medium"
 

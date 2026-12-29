@@ -4,13 +4,17 @@ import android.Manifest
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
+import android.content.ComponentCallbacks
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -22,8 +26,13 @@ import android.speech.SpeechRecognizer
 import android.text.InputType
 import android.text.TextUtils
 import android.util.TypedValue
+import android.view.ActionMode
+import android.view.ContextThemeWrapper
+import android.view.Display
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.Menu
+import android.view.MenuInflater
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -35,6 +44,8 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.PopupMenu
+import android.widget.PopupWindow
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.core.content.ContextCompat
@@ -67,8 +78,33 @@ class FloatingOverlayManager(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val windowManager: WindowManager? =
         context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+    private val displayManager: DisplayManager? =
+        context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
     private val positionPrefs =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private var isDisplayObserversRegistered: Boolean = false
+    private var lastScreenMetrics: ScreenMetrics? = null
+    private var isDraggingMascot: Boolean = false
+    private var pendingReconcileRunnable: Runnable? = null
+
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+        override fun onDisplayRemoved(displayId: Int) = Unit
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId == Display.DEFAULT_DISPLAY) {
+                scheduleOverlayBoundsReconcile()
+            }
+        }
+    }
+
+    private val componentCallbacks = object : ComponentCallbacks {
+        override fun onConfigurationChanged(newConfig: Configuration) {
+            scheduleOverlayBoundsReconcile()
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun onLowMemory() = Unit
+    }
 
     private var mascotView: PixelMascotAvatarView? = null
     private var mascotParams: WindowManager.LayoutParams? = null
@@ -88,6 +124,9 @@ class FloatingOverlayManager(
     private var outputScrollView: MaxHeightScrollView? = null
     private var flexSpacerView: View? = null
     private var outputTextView: TextView? = null
+    private var activeActionMode: ActionMode? = null
+    private var selectionPopupWindow: PopupWindow? = null
+    private var selectionPopupReshowRunnable: Runnable? = null
     private var inputEditView: EditText? = null
     private var voiceBtnView: TextView? = null
     private var sendBtnView: TextView? = null
@@ -97,6 +136,7 @@ class FloatingOverlayManager(
 
     private var activeApprovalId: String? = null
     private var previewHideRunnable: Runnable? = null
+    private val previewPhaseRunnables = mutableListOf<Runnable>()
     private var dockAnimator: ValueAnimator? = null
     private var speechRecognizer: SpeechRecognizer? = null
 
@@ -108,6 +148,8 @@ class FloatingOverlayManager(
     private var pendingStatusText: String = "思考中…"
     private var pendingOutputText: String = ""
     private var pendingApproval: PendingApproval? = null
+    private var syncedConversationTitle: String? = null
+    private var syncedConversationText: String = ""
 
     private var savedMascotX: Int = -1
     private var savedMascotY: Int = -1
@@ -133,12 +175,46 @@ class FloatingOverlayManager(
     fun canDrawOverlays(): Boolean =
         Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
 
+    fun syncConversationSnapshot(sessionTitle: String?, entries: List<OverlayChatEntry>) {
+        mainHandler.post {
+            syncedConversationTitle = sessionTitle?.trim()?.takeIf { it.isNotEmpty() }
+            syncedConversationText = OverlayConversationFormatter.formatTranscript(entries)
+            if (previewHideRunnable != null) return@post
+            if (!isAgentRunning) {
+                val idleStatus = OverlayConversationFormatter.formatIdleStatus(
+                    syncedConversationTitle,
+                    syncedConversationText.isNotEmpty()
+                )
+                pendingStatusText = idleStatus
+                pendingOutputText = ""
+                if (statusView != null) {
+                    applyStatusText(idleStatus)
+                }
+                if (outputScrollView != null && outputTextView != null) {
+                    applyOutputText(syncedConversationText, scrollToBottom = true)
+                }
+            } else {
+                val combined = OverlayConversationFormatter.composeLiveDisplay(
+                    syncedConversationText,
+                    pendingOutputText
+                )
+                if (outputScrollView != null && outputTextView != null) {
+                    applyOutputText(combined, scrollToBottom = true)
+                }
+            }
+        }
+    }
+
     fun setAppInForeground(inForeground: Boolean) {
         mainHandler.post {
             if (isAppInForeground == inForeground) return@post
             isAppInForeground = inForeground
             if (inForeground) {
-                mascotView?.setSpeaking(false)
+                if (isAgentRunning) {
+                    mascotView?.setMascotState(MascotState.WORKING)
+                } else if (mascotView?.getMascotState() != MascotState.COMPLETED) {
+                    mascotView?.setMascotState(MascotState.IDLE)
+                }
                 if (previewHideRunnable == null) {
                     collapseBubble()
                 }
@@ -154,14 +230,36 @@ class FloatingOverlayManager(
                 ensureMascotAttached()
                 stopBtnView?.visibility = View.VISIBLE
                 applyStatusText(pendingStatusText)
-                applyOutputText(pendingOutputText, scrollToBottom = true)
+                applyOutputText(
+                    OverlayConversationFormatter.composeLiveDisplay(
+                        syncedConversationText,
+                        pendingOutputText
+                    ),
+                    scrollToBottom = true
+                )
                 if (approval != null) {
                     applyApprovalUi(approval)
                 } else {
                     clearApprovalUi()
                 }
-                mascotView?.setSpeaking(true)
+                mascotView?.setMascotState(MascotState.WORKING)
                 expandBubble(undock = true)
+            } else if (persistentMode && canDrawOverlays() && windowManager != null) {
+                val idleStatus = OverlayConversationFormatter.formatIdleStatus(
+                    syncedConversationTitle,
+                    syncedConversationText.isNotEmpty()
+                )
+                ensureViewsCreated(
+                    initialStatus = idleStatus,
+                    headerLabel = "PocketAgent"
+                )
+                ensureMascotAttached()
+                stopBtnView?.visibility = View.GONE
+                applyStatusText(idleStatus)
+                applyOutputText(syncedConversationText, scrollToBottom = true)
+                if (mascotView?.getMascotState() != MascotState.COMPLETED) {
+                    mascotView?.setMascotState(MascotState.IDLE)
+                }
             }
         }
     }
@@ -176,6 +274,7 @@ class FloatingOverlayManager(
                     headerLabel = "PocketAgent"
                 )
                 ensureMascotAttached()
+                mascotView?.setMascotState(if (isAgentRunning) MascotState.WORKING else MascotState.IDLE)
             } else if (!isAgentRunning) {
                 hideInternal()
             }
@@ -199,8 +298,8 @@ class FloatingOverlayManager(
                 mascotView?.setApprovalAlert(false)
                 applyStatusText(initialStatus)
                 stopBtnView?.visibility = View.VISIBLE
-                applyOutputText("", scrollToBottom = false)
-                mascotView?.setSpeaking(false)
+                applyOutputText(syncedConversationText, scrollToBottom = true)
+                mascotView?.setMascotState(MascotState.WORKING)
                 return@post
             }
             if (!canDrawOverlays() || windowManager == null) return@post
@@ -209,8 +308,8 @@ class FloatingOverlayManager(
             clearApprovalUi()
             applyStatusText(initialStatus)
             stopBtnView?.visibility = View.VISIBLE
-            applyOutputText("", scrollToBottom = false)
-            mascotView?.setSpeaking(true)
+            applyOutputText(syncedConversationText, scrollToBottom = true)
+            mascotView?.setMascotState(MascotState.WORKING)
             expandBubble(undock = true)
         }
     }
@@ -218,7 +317,10 @@ class FloatingOverlayManager(
     fun updateOutput(text: String) {
         mainHandler.post {
             pendingOutputText = text
-            applyOutputText(text, scrollToBottom = true)
+            applyOutputText(
+                OverlayConversationFormatter.composeLiveDisplay(syncedConversationText, text),
+                scrollToBottom = true
+            )
         }
     }
 
@@ -226,12 +328,18 @@ class FloatingOverlayManager(
         val scroll = outputScrollView ?: return
         val tv = outputTextView ?: return
         if (text.isBlank()) {
-            tv.text = ""
+            if (!tv.text.isNullOrEmpty()) {
+                activeActionMode?.finish()
+                tv.text = ""
+            }
             scroll.visibility = View.GONE
         } else {
             scroll.visibility = View.VISIBLE
-            tv.text = text
-            if (scrollToBottom) {
+            val changed = tv.text?.toString() != text
+            if (changed) {
+                tv.text = text
+            }
+            if (scrollToBottom && changed && activeActionMode == null) {
                 scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
             }
         }
@@ -283,20 +391,27 @@ class FloatingOverlayManager(
         }
     }
 
-    fun onAgentRunFinished(summaryStatus: String = "已完成") {
+    fun onAgentRunFinished(summaryStatus: String = "已完成", celebrate: Boolean = true) {
         mainHandler.post {
             isAgentRunning = false
             pendingStatusText = summaryStatus
             pendingApproval = null
-            mascotView?.setSpeaking(false)
             stopBtnView?.visibility = View.GONE
-            if (persistentMode || isBubbleAttached) {
+            if (persistentMode || isBubbleAttached || isMascotAttached) {
                 headerLabelView?.text = "PocketAgent"
                 if (activeApprovalId == null) {
                     headerLabelView?.setTextColor(Color.parseColor("#B8B3A8"))
                     (headerDotView?.background as? GradientDrawable)?.setColor(Color.parseColor("#D97757"))
                 }
                 applyStatusText(summaryStatus)
+                if (pendingOutputText.isBlank()) {
+                    applyOutputText(syncedConversationText, scrollToBottom = true)
+                }
+                if (celebrate && isMascotAttached) {
+                    mascotView?.triggerCompletedCelebration(MascotAnimationMath.DEFAULT_CELEBRATION_DURATION_MS)
+                } else {
+                    mascotView?.setMascotState(MascotState.IDLE)
+                }
             } else {
                 hideInternal()
             }
@@ -314,8 +429,8 @@ class FloatingOverlayManager(
                 headerLabelView?.text = "正在执行"
             }
             applyStatusText(status)
-            if (isAgentRunning && !isAppInForeground) {
-                mascotView?.setSpeaking(true)
+            if (isAgentRunning) {
+                mascotView?.setMascotState(MascotState.WORKING)
             }
         }
     }
@@ -366,25 +481,46 @@ class FloatingOverlayManager(
         mainHandler.post {
             if (!canDrawOverlays() || windowManager == null) return@post
             cancelPreviewTimer()
-            val previewMsg = "悬浮助手预览中"
+            val totalDurationMs = maxOf(durationMs, 8_200L)
+            val previewMsg = "差分预览：待机眨眼 → 翻书记录 → 完成笑脸"
             ensureViewsCreated(previewMsg, headerLabel = "PocketAgent")
             ensureMascotAttached()
             headerLabelView?.text = "PocketAgent"
-            applyStatusText(previewMsg)
+            applyStatusText("① 常态挂机：自然眨眼中…")
             stopBtnView?.visibility = if (isAgentRunning) View.VISIBLE else View.GONE
-            outputTextView?.text = "侧拉图标贴边可露出半个头像，轻点恢复；支持直接打字或语音发送指令，并在此实时查看输出。"
+            outputTextView?.text = "空闲时小猫会自然眨眼；执行任务时左下角出现书本与小笔持续书写；任务完成会切到笑眼上下晃动约 2 秒后恢复常态。"
             outputScrollView?.visibility = View.VISIBLE
             syncBubbleHeightLayout()
-            mascotView?.setSpeaking(true)
+            mascotView?.setMascotState(MascotState.IDLE)
             expandBubble(undock = true)
+
+            val workingPhase = Runnable {
+                if (previewHideRunnable == null || isAgentRunning) return@Runnable
+                applyStatusText("② 任务执行中：左下角书本 + 小笔书写")
+                mascotView?.setMascotState(MascotState.WORKING)
+            }
+            val celebratePhase = Runnable {
+                if (previewHideRunnable == null || isAgentRunning) return@Runnable
+                applyStatusText("③ 任务完成！开心上下晃笑一笑（~2 秒）")
+                mascotView?.triggerCompletedCelebration(MascotAnimationMath.DEFAULT_CELEBRATION_DURATION_MS)
+            }
+            previewPhaseRunnables.add(workingPhase)
+            previewPhaseRunnables.add(celebratePhase)
+            mainHandler.postDelayed(workingPhase, 1_800L)
+            mainHandler.postDelayed(celebratePhase, 5_000L)
+
             val runnable = Runnable {
                 previewHideRunnable = null
+                previewPhaseRunnables.clear()
                 if (persistentMode || isAgentRunning) {
-                    mascotView?.setSpeaking(isAgentRunning && !isAppInForeground)
+                    mascotView?.setMascotState(if (isAgentRunning) MascotState.WORKING else MascotState.IDLE)
                     if (!isAgentRunning) {
-                        outputTextView?.text = ""
-                        outputScrollView?.visibility = View.GONE
-                        syncBubbleHeightLayout()
+                        val idleStatus = OverlayConversationFormatter.formatIdleStatus(
+                            syncedConversationTitle,
+                            syncedConversationText.isNotEmpty()
+                        )
+                        applyStatusText(idleStatus)
+                        applyOutputText(syncedConversationText, scrollToBottom = true)
                         collapseBubble()
                     } else if (isAppInForeground) {
                         collapseBubble()
@@ -394,7 +530,7 @@ class FloatingOverlayManager(
                 }
             }
             previewHideRunnable = runnable
-            mainHandler.postDelayed(runnable, durationMs)
+            mainHandler.postDelayed(runnable, totalDurationMs)
         }
     }
 
@@ -413,7 +549,7 @@ class FloatingOverlayManager(
     private fun readScreenMetrics(): ScreenMetrics {
         val edgePad = dp(8)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && windowManager != null) {
-            val metrics = windowManager.currentWindowMetrics
+            val metrics = windowManager.maximumWindowMetrics
             val bounds = metrics.bounds
             val insets = metrics.windowInsets.getInsetsIgnoringVisibility(
                 WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
@@ -511,6 +647,80 @@ class FloatingOverlayManager(
         }
     }
 
+    private fun registerDisplayObservers() {
+        if (isDisplayObserversRegistered) return
+        isDisplayObserversRegistered = true
+        runCatching { displayManager?.registerDisplayListener(displayListener, mainHandler) }
+        runCatching { context.registerComponentCallbacks(componentCallbacks) }
+    }
+
+    private fun unregisterDisplayObservers() {
+        if (!isDisplayObserversRegistered) return
+        isDisplayObserversRegistered = false
+        runCatching { displayManager?.unregisterDisplayListener(displayListener) }
+        runCatching { context.unregisterComponentCallbacks(componentCallbacks) }
+    }
+
+    private fun scheduleOverlayBoundsReconcile() {
+        mainHandler.post { reconcileOverlayBounds() }
+        pendingReconcileRunnable?.let { mainHandler.removeCallbacks(it) }
+        val runnable = Runnable {
+            pendingReconcileRunnable = null
+            reconcileOverlayBounds()
+        }
+        pendingReconcileRunnable = runnable
+        mainHandler.postDelayed(runnable, 180L)
+    }
+
+    private fun reconcileOverlayBounds() {
+        val mascot = mascotView ?: return
+        val mLp = mascotParams ?: return
+        if (!isMascotAttached || isDraggingMascot || isResizingBubble) return
+        val newMetrics = readScreenMetrics()
+        val prevMetrics = lastScreenMetrics
+        val metricsChanged = prevMetrics != null && prevMetrics != newMetrics
+        if (!metricsChanged && dockAnimator?.isRunning == true) return
+        val oldMetrics = prevMetrics ?: newMetrics
+        val mascotSize = dp(MASCOT_SIZE_DP)
+        val (targetX, targetY) = OverlayPositionCalculator.repositionMascotForScreenChange(
+            currentX = mLp.x,
+            currentY = mLp.y,
+            isDocked = isDocked,
+            mascotSize = mascotSize,
+            oldScreenW = oldMetrics.screenW,
+            oldScreenH = oldMetrics.screenH,
+            oldSafeLeft = oldMetrics.safeLeft,
+            oldSafeTop = oldMetrics.safeTop,
+            oldSafeRight = oldMetrics.safeRight,
+            oldSafeBottom = oldMetrics.safeBottom,
+            newScreenW = newMetrics.screenW,
+            newScreenH = newMetrics.screenH,
+            newSafeLeft = newMetrics.safeLeft,
+            newSafeTop = newMetrics.safeTop,
+            newSafeRight = newMetrics.safeRight,
+            newSafeBottom = newMetrics.safeBottom
+        )
+        lastScreenMetrics = newMetrics
+        if (metricsChanged) {
+            dockAnimator?.cancel()
+            dismissSelectionPopup()
+        }
+        if (mLp.x != targetX || mLp.y != targetY) {
+            mLp.x = targetX
+            mLp.y = targetY
+            runCatching { windowManager?.updateViewLayout(mascot, mLp) }
+        }
+        savedMascotX = if (isDocked) {
+            (newMetrics.screenW - newMetrics.safeRight - mascotSize).coerceAtLeast(newMetrics.safeLeft)
+        } else {
+            targetX
+        }
+        savedMascotY = targetY
+        if (isBubbleAttached) {
+            repositionBubble(keepCurrentTop = false)
+        }
+    }
+
     private fun ensureMascotAttached() {
         val mascot = mascotView ?: return
         val lp = mascotParams ?: return
@@ -521,11 +731,13 @@ class FloatingOverlayManager(
         lp.y = y
         savedMascotX = x
         savedMascotY = y
+        lastScreenMetrics = m
         isDocked = false
         mascot.alpha = 1f
         runCatching {
             windowManager?.addView(mascot, lp)
             isMascotAttached = true
+            registerDisplayObservers()
         }
     }
 
@@ -599,10 +811,32 @@ class FloatingOverlayManager(
             isDocked = false
             mascot.alpha = 1f
             val m = readScreenMetrics()
+            lastScreenMetrics = m
             val (ux, uy) = resolveInitialMascotPosition(m, dp(MASCOT_SIZE_DP))
             mLp.x = ux
             mLp.y = uy
             runCatching { windowManager?.updateViewLayout(mascot, mLp) }
+        }
+
+        if (previewHideRunnable == null) {
+            if (!isAgentRunning) {
+                val idleStatus = OverlayConversationFormatter.formatIdleStatus(
+                    syncedConversationTitle,
+                    syncedConversationText.isNotEmpty()
+                )
+                headerLabelView?.text = "PocketAgent"
+                stopBtnView?.visibility = View.GONE
+                applyStatusText(idleStatus)
+                applyOutputText(syncedConversationText, scrollToBottom = true)
+            } else {
+                applyOutputText(
+                    OverlayConversationFormatter.composeLiveDisplay(
+                        syncedConversationText,
+                        pendingOutputText
+                    ),
+                    scrollToBottom = true
+                )
+            }
         }
 
         if (!isBubbleAttached) {
@@ -618,6 +852,9 @@ class FloatingOverlayManager(
             runCatching {
                 windowManager?.addView(bubble, bLp)
                 isBubbleAttached = true
+                if (outputScrollView?.visibility == View.VISIBLE) {
+                    outputScrollView?.post { outputScrollView?.fullScroll(View.FOCUS_DOWN) }
+                }
             }
         } else {
             repositionBubble(keepCurrentTop = true)
@@ -664,9 +901,11 @@ class FloatingOverlayManager(
     private fun cancelPreviewTimer() {
         previewHideRunnable?.let { mainHandler.removeCallbacks(it) }
         previewHideRunnable = null
+        previewPhaseRunnables.forEach { mainHandler.removeCallbacks(it) }
+        previewPhaseRunnables.clear()
     }
 
-    private fun setWindowFocusable(focusable: Boolean) {
+    private fun setWindowFocusable(focusable: Boolean, focusInput: Boolean = focusable) {
         val bubble = bubbleContainer ?: return
         val lp = bubbleParams ?: return
         val alwaysOnFlags =
@@ -674,28 +913,317 @@ class FloatingOverlayManager(
                 WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
         val currentlyFocusable = (lp.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) == 0
         val hasAlwaysOn = (lp.flags and alwaysOnFlags) == alwaysOnFlags
-        if (currentlyFocusable == focusable && hasAlwaysOn) {
-            if (focusable && isBubbleAttached) {
-                inputEditView?.requestFocus()
-                showSoftKeyboard()
+        if (!focusable) {
+            activeActionMode?.finish()
+            dismissSelectionPopup()
+        } else if (focusInput) {
+            activeActionMode?.finish()
+        }
+
+        val needsLayoutUpdate = (currentlyFocusable != focusable) || !hasAlwaysOn
+        if (needsLayoutUpdate) {
+            lp.flags = if (focusable) {
+                (lp.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()) or alwaysOnFlags
+            } else {
+                lp.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or alwaysOnFlags
             }
-            return
+            if (isBubbleAttached) {
+                runCatching { windowManager?.updateViewLayout(bubble, lp) }
+            }
         }
-        lp.flags = if (focusable) {
-            (lp.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()) or alwaysOnFlags
-        } else {
-            lp.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or alwaysOnFlags
-        }
-        if (isBubbleAttached) {
-            runCatching { windowManager?.updateViewLayout(bubble, lp) }
-        }
+
         if (focusable && isBubbleAttached) {
-            inputEditView?.requestFocus()
-            inputEditView?.postDelayed({ showSoftKeyboard() }, 60L)
+            if (focusInput) {
+                inputEditView?.requestFocus()
+                if (needsLayoutUpdate) {
+                    inputEditView?.postDelayed({ showSoftKeyboard() }, 60L)
+                } else {
+                    showSoftKeyboard()
+                }
+            } else {
+                hideSoftKeyboard()
+                inputEditView?.clearFocus()
+            }
         } else {
             hideSoftKeyboard()
             inputEditView?.clearFocus()
+            outputTextView?.clearFocus()
         }
+    }
+
+    private fun dismissSelectionPopup() {
+        selectionPopupReshowRunnable?.let { mainHandler.removeCallbacks(it) }
+        selectionPopupReshowRunnable = null
+        selectionPopupWindow?.let { popup ->
+            runCatching { popup.dismiss() }
+        }
+        selectionPopupWindow = null
+    }
+
+    private fun startOverlayActionMode(
+        targetView: View,
+        callback: ActionMode.Callback,
+        type: Int
+    ): ActionMode? {
+        activeActionMode?.finish()
+        dismissSelectionPopup()
+        val themedCtx = ContextThemeWrapper(context, android.R.style.Theme_Material)
+        val menu = PopupMenu(themedCtx, targetView).menu
+        val inflater = MenuInflater(themedCtx)
+
+        val mode = object : ActionMode() {
+            private var modeTitle: CharSequence? = null
+            private var modeSubtitle: CharSequence? = null
+            private var modeCustomView: View? = null
+            private var finished: Boolean = false
+
+            init {
+                this.type = type
+            }
+
+            override fun setTitle(title: CharSequence?) {
+                modeTitle = title
+            }
+
+            override fun setTitle(resId: Int) {
+                modeTitle = context.getString(resId)
+            }
+
+            override fun setSubtitle(subtitle: CharSequence?) {
+                modeSubtitle = subtitle
+            }
+
+            override fun setSubtitle(resId: Int) {
+                modeSubtitle = context.getString(resId)
+            }
+
+            override fun setCustomView(view: View?) {
+                modeCustomView = view
+            }
+
+            override fun invalidate() {
+                callback.onPrepareActionMode(this, menu)
+                showOrUpdateSelectionPopup(targetView, this, callback, menu)
+            }
+
+            override fun invalidateContentRect() {
+                repositionSelectionPopup(targetView, this, callback)
+            }
+
+            override fun hide(duration: Long) {
+                selectionPopupReshowRunnable?.let { mainHandler.removeCallbacks(it) }
+                selectionPopupReshowRunnable = null
+                val popup = selectionPopupWindow ?: return
+                if (duration == 0L) {
+                    popup.contentView?.visibility = View.VISIBLE
+                    repositionSelectionPopup(targetView, this, callback)
+                } else {
+                    popup.contentView?.visibility = View.INVISIBLE
+                    val delayMs = if (duration == ActionMode.DEFAULT_HIDE_DURATION.toLong()) {
+                        ViewConfiguration.getDefaultActionModeHideDuration()
+                    } else {
+                        duration.coerceIn(100L, 2_000L)
+                    }
+                    val runnable = Runnable {
+                        selectionPopupReshowRunnable = null
+                        if (activeActionMode === this) {
+                            selectionPopupWindow?.contentView?.visibility = View.VISIBLE
+                            repositionSelectionPopup(targetView, this, callback)
+                        }
+                    }
+                    selectionPopupReshowRunnable = runnable
+                    mainHandler.postDelayed(runnable, delayMs)
+                }
+            }
+
+            override fun finish() {
+                if (finished) return
+                finished = true
+                if (activeActionMode === this) {
+                    activeActionMode = null
+                    dismissSelectionPopup()
+                }
+                callback.onDestroyActionMode(this)
+            }
+
+            override fun getMenu(): Menu = menu
+            override fun getTitle(): CharSequence? = modeTitle
+            override fun getSubtitle(): CharSequence? = modeSubtitle
+            override fun getCustomView(): View? = modeCustomView
+            override fun getMenuInflater(): MenuInflater = inflater
+        }
+
+        if (!callback.onCreateActionMode(mode, menu)) {
+            return null
+        }
+        callback.onPrepareActionMode(mode, menu)
+        activeActionMode = mode
+        showOrUpdateSelectionPopup(targetView, mode, callback, menu)
+        return mode
+    }
+
+    private fun buildSelectionPopupBar(
+        mode: ActionMode,
+        callback: ActionMode.Callback,
+        menu: Menu
+    ): LinearLayout? {
+        val orderedItems = listOf(
+            android.R.id.copy to "复制",
+            android.R.id.cut to "剪切",
+            android.R.id.paste to "粘贴",
+            android.R.id.selectAll to "全选"
+        )
+        val visibleItems = orderedItems.mapNotNull { (itemId, label) ->
+            val item = menu.findItem(itemId)
+            if (item != null && item.isVisible) Triple(itemId, label, item) else null
+        }
+        if (visibleItems.isEmpty()) return null
+
+        val bar = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            elevation = dp(8).toFloat()
+            setPadding(dp(4), dp(2), dp(4), dp(2))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#FF2B2A26"))
+                cornerRadius = dp(20).toFloat()
+                setStroke(dp(1), Color.parseColor("#38FFFFFF"))
+            }
+        }
+        visibleItems.forEachIndexed { index, (itemId, label, item) ->
+            if (index > 0) {
+                val divider = View(context).apply {
+                    setBackgroundColor(Color.parseColor("#26FFFFFF"))
+                    layoutParams = LinearLayout.LayoutParams(dp(1), dp(14))
+                }
+                bar.addView(divider)
+            }
+            val btn = TextView(context).apply {
+                text = label
+                maxLines = 1
+                isSingleLine = true
+                setTextColor(Color.parseColor("#F7F5F0"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                typeface = if (itemId == android.R.id.copy) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                setPadding(dp(11), dp(7), dp(11), dp(7))
+                setOnClickListener {
+                    callback.onActionItemClicked(mode, item)
+                    if (itemId == android.R.id.copy) {
+                        applyStatusText("已复制选中内容")
+                    }
+                }
+            }
+            bar.addView(btn)
+        }
+        return bar
+    }
+
+    private fun computeSelectionPopupPosition(
+        targetView: View,
+        mode: ActionMode,
+        callback: ActionMode.Callback,
+        popupW: Int,
+        popupH: Int
+    ): Pair<Int, Int> {
+        val m = readScreenMetrics()
+        val loc = IntArray(2)
+        targetView.getLocationOnScreen(loc)
+        val contentRect = Rect()
+        if (callback is ActionMode.Callback2) {
+            callback.onGetContentRect(mode, targetView, contentRect)
+        }
+        val selLeft: Int
+        val selTop: Int
+        val selRight: Int
+        val selBottom: Int
+        if (!contentRect.isEmpty) {
+            selLeft = loc[0] + contentRect.left
+            selTop = loc[1] + contentRect.top
+            selRight = loc[0] + contentRect.right
+            selBottom = loc[1] + contentRect.bottom
+        } else {
+            selLeft = loc[0]
+            selTop = loc[1]
+            selRight = loc[0] + targetView.width
+            selBottom = loc[1] + targetView.height
+        }
+        return OverlayPositionCalculator.computeFloatingToolbarPosition(
+            selLeft = selLeft,
+            selTop = selTop,
+            selRight = selRight,
+            selBottom = selBottom,
+            popupW = popupW,
+            popupH = popupH,
+            marginPx = dp(10),
+            screenW = m.screenW,
+            screenH = m.screenH,
+            safeLeft = m.safeLeft,
+            safeTop = m.safeTop,
+            safeRight = m.safeRight,
+            safeBottom = m.safeBottom
+        )
+    }
+
+    private fun showOrUpdateSelectionPopup(
+        targetView: View,
+        mode: ActionMode,
+        callback: ActionMode.Callback,
+        menu: Menu
+    ) {
+        if (!isBubbleAttached || !targetView.isAttachedToWindow) {
+            dismissSelectionPopup()
+            return
+        }
+        val bar = buildSelectionPopupBar(mode, callback, menu)
+        if (bar == null) {
+            dismissSelectionPopup()
+            return
+        }
+        bar.measure(
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        )
+        val popupW = bar.measuredWidth
+        val popupH = bar.measuredHeight
+        val (x, y) = computeSelectionPopupPosition(targetView, mode, callback, popupW, popupH)
+
+        val existing = selectionPopupWindow
+        if (existing != null && existing.isShowing) {
+            existing.contentView = bar
+            runCatching { existing.update(x, y, popupW, popupH) }
+            return
+        }
+        dismissSelectionPopup()
+        val popup = PopupWindow(
+            bar,
+            popupW,
+            popupH,
+            false
+        ).apply {
+            isOutsideTouchable = false
+            isClippingEnabled = true
+            elevation = dp(8).toFloat()
+        }
+        selectionPopupWindow = popup
+        runCatching {
+            popup.showAtLocation(targetView, Gravity.NO_GRAVITY, x, y)
+        }.onFailure {
+            selectionPopupWindow = null
+        }
+    }
+
+    private fun repositionSelectionPopup(
+        targetView: View,
+        mode: ActionMode,
+        callback: ActionMode.Callback
+    ) {
+        val popup = selectionPopupWindow ?: return
+        if (!popup.isShowing || !isBubbleAttached || !targetView.isAttachedToWindow) return
+        val content = popup.contentView ?: return
+        val popupW = content.measuredWidth.takeIf { it > 0 } ?: popup.width
+        val popupH = content.measuredHeight.takeIf { it > 0 } ?: popup.height
+        val (x, y) = computeSelectionPopupPosition(targetView, mode, callback, popupW, popupH)
+        runCatching { popup.update(x, y, popupW, popupH) }
     }
 
     private fun showSoftKeyboard() {
@@ -749,6 +1277,7 @@ class FloatingOverlayManager(
         isDocked = true
         mascot.alpha = 0.78f
         val m = readScreenMetrics()
+        lastScreenMetrics = m
         val mascotSize = dp(MASCOT_SIZE_DP)
         val (safeX, safeY) = OverlayPositionCalculator.clampMascotPosition(
             x = mLp.x,
@@ -909,12 +1438,19 @@ class FloatingOverlayManager(
     }
 
     private fun hideInternal() {
+        pendingReconcileRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingReconcileRunnable = null
+        unregisterDisplayObservers()
+        activeActionMode?.finish()
+        activeActionMode = null
+        dismissSelectionPopup()
         dockAnimator?.cancel()
         dockAnimator = null
         stopVoiceRecognition(resetLabel = false)
         runCatching { speechRecognizer?.cancel() }
         runCatching { speechRecognizer?.destroy() }
         speechRecognizer = null
+        mascotView?.onConfigChangedCallback = null
         mascotView?.stopAnimation()
 
         bubbleContainer?.let { bubble ->
@@ -955,13 +1491,16 @@ class FloatingOverlayManager(
         activeApprovalId = null
         isDocked = false
         isResizingBubble = false
+        isDraggingMascot = false
+        lastScreenMetrics = null
     }
 
     private class OverlayBubbleFrameLayout(
         context: Context,
         private val onOutsideTouch: () -> Unit,
         private val isWindowFocusable: () -> Boolean,
-        private val onBackPressed: () -> Unit
+        private val onBackPressed: () -> Unit,
+        private val onStartActionMode: (View, ActionMode.Callback, Int) -> ActionMode?
     ) : FrameLayout(context) {
         override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
             if (ev.action == MotionEvent.ACTION_OUTSIDE) {
@@ -981,6 +1520,17 @@ class FloatingOverlayManager(
             }
             return super.dispatchKeyEvent(event)
         }
+
+        override fun startActionModeForChild(
+            originalView: View,
+            callback: ActionMode.Callback
+        ): ActionMode? = onStartActionMode(originalView, callback, ActionMode.TYPE_PRIMARY)
+
+        override fun startActionModeForChild(
+            originalView: View,
+            callback: ActionMode.Callback,
+            type: Int
+        ): ActionMode? = onStartActionMode(originalView, callback, type)
     }
 
     private class MaxHeightScrollView(
@@ -1008,15 +1558,19 @@ class FloatingOverlayManager(
         val mascotSize = dp(MASCOT_SIZE_DP)
         val bubbleW = dp(BUBBLE_WIDTH_DP)
 
+        val themedContext = ContextThemeWrapper(context, android.R.style.Theme_Material)
         val bubbleBg = SpeechBubbleDrawable(density)
         val bubble = OverlayBubbleFrameLayout(
-            context = context,
+            context = themedContext,
             onOutsideTouch = { setWindowFocusable(false) },
             isWindowFocusable = {
                 val flags = bubbleParams?.flags ?: WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                 (flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) == 0
             },
-            onBackPressed = { setWindowFocusable(false) }
+            onBackPressed = { setWindowFocusable(false) },
+            onStartActionMode = { targetView, callback, type ->
+                startOverlayActionMode(targetView, callback, type)
+            }
         ).apply {
             background = bubbleBg
             elevation = dp(6).toFloat()
@@ -1139,7 +1693,7 @@ class FloatingOverlayManager(
         }
         bubbleContent.addView(status)
 
-        val outputScroll = MaxHeightScrollView(context, dp(168)).apply {
+        val outputScroll = MaxHeightScrollView(themedContext, dp(168)).apply {
             visibility = View.GONE
             isVerticalScrollBarEnabled = true
             overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
@@ -1156,14 +1710,22 @@ class FloatingOverlayManager(
             }
             setPadding(dp(8), dp(6), dp(8), dp(6))
         }
-        val outputTv = TextView(context).apply {
+        val outputTv = TextView(themedContext).apply {
             setTextColor(Color.parseColor("#F7F5F0"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             setLineSpacing(dp(2).toFloat(), 1f)
+            setTextIsSelectable(true)
+            highlightColor = Color.parseColor("#66D97757")
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
+            setOnTouchListener { _, event ->
+                if (event.action == MotionEvent.ACTION_DOWN) {
+                    setWindowFocusable(focusable = true, focusInput = false)
+                }
+                false
+            }
         }
         outputScroll.addView(outputTv)
         bubbleContent.addView(outputScroll)
@@ -1274,7 +1836,7 @@ class FloatingOverlayManager(
                 topMargin = dp(8)
             }
         }
-        val inputEdit = EditText(context).apply {
+        val inputEdit = EditText(themedContext).apply {
             hint = "发消息…"
             setHintTextColor(Color.parseColor("#8C877D"))
             setTextColor(Color.parseColor("#F7F5F0"))
@@ -1368,7 +1930,14 @@ class FloatingOverlayManager(
         }
         bubble.addView(resizeHandle)
 
-        val mascot = PixelMascotAvatarView(context)
+        val mascot = PixelMascotAvatarView(context).apply {
+            setMascotState(if (isAgentRunning) MascotState.WORKING else MascotState.IDLE)
+            onConfigChangedCallback = { scheduleOverlayBoundsReconcile() }
+            setOnApplyWindowInsetsListener { v, insets ->
+                scheduleOverlayBoundsReconcile()
+                v.onApplyWindowInsets(insets)
+            }
+        }
 
         val winType = overlayWindowType()
         val mLp = WindowManager.LayoutParams(
@@ -1408,6 +1977,7 @@ class FloatingOverlayManager(
                 val dockedX = OverlayPositionCalculator.dockedMascotX(m.screenW, mascotSize)
                 when (event.action) {
                     MotionEvent.ACTION_DOWN -> {
+                        isDraggingMascot = true
                         setWindowFocusable(false)
                         dockAnimator?.cancel()
                         initialX = lp.x
@@ -1445,6 +2015,8 @@ class FloatingOverlayManager(
                         return true
                     }
                     MotionEvent.ACTION_UP -> {
+                        isDraggingMascot = false
+                        lastScreenMetrics = m
                         if (!moved) {
                             if (isDocked) {
                                 expandBubble(undock = true)
@@ -1485,6 +2057,11 @@ class FloatingOverlayManager(
                                 }
                             }
                         }
+                        return true
+                    }
+                    MotionEvent.ACTION_CANCEL -> {
+                        isDraggingMascot = false
+                        reconcileOverlayBounds()
                         return true
                     }
                     else -> return false
@@ -1545,6 +2122,7 @@ class FloatingOverlayManager(
                     }
                     MotionEvent.ACTION_UP -> {
                         if (moved) {
+                            lastScreenMetrics = m
                             saveMascotPosition(mLpRef.x, mLpRef.y)
                         }
                         return true

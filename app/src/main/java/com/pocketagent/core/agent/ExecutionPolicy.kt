@@ -187,14 +187,11 @@ object PrivacyShield {
         "read_file_content",
         "ocr_image",
         "transcribe_audio",
-        "media_store",
         "calculate_data",
         "web_browser",
-        "system_action",
+        "android_intent",
+        "content_provider",
         "device_control",
-        "app_manager",
-        "system_calendar_alarm",
-        "search_contacts",
         "read_notifications",
         "save_memory",
         "use_skill"
@@ -406,13 +403,11 @@ object PrivacyShield {
         val action = args["action"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
         return when (tool.name) {
             "list_directory", "search_files", "read_file_content", "ocr_image",
-            "transcribe_audio", "media_store", "calculate_data", "read_notifications", "use_skill" -> true
+            "transcribe_audio", "calculate_data", "read_notifications", "use_skill" -> true
             "web_browser" -> action.isEmpty() || action in webReadOnlyActions
-            "system_action" -> action == "device_status" || action == "clipboard_read"
-            "device_control" -> action == "get_status" || action == "get_location"
-            "app_manager" -> action == "list_apps" || action == "app_info"
-            "system_calendar_alarm" -> action == "list"
-            "search_contacts" -> action.isEmpty() || action == "search"
+            "device_control" -> action == "get_status" || action == "get_location" || action == "clipboard_read"
+            "android_intent" -> action == "list_apps" || action == "app_info"
+            "content_provider" -> action in setOf("query", "media_recent", "contacts_search", "calendar_list")
             "save_memory" -> action == "search"
             else -> {
                 if (tool.name.startsWith("mcp__") || tool.name.startsWith("ext__")) {
@@ -436,8 +431,13 @@ object PrivacyShield {
         return when {
             name == "file_organize" || name == "edit_text_file" ||
                 name == "local_shell" || name == "phone_action" -> true
-            name == "app_manager" && action in setOf("dial_phone", "compose_sms", "compose_email") -> true
-            name == "system_action" && action in setOf("share_content", "open_url") -> true
+            name == "android_intent" && action in setOf(
+                "dial_phone", "compose_sms", "compose_email", "share_content", "open_url", "start_intent"
+            ) -> true
+            name == "content_provider" && action in setOf(
+                "calendar_create", "calendar_update", "calendar_delete", "contacts_create"
+            ) -> true
+            name == "device_control" && action == "clipboard_write" -> true
             name.startsWith("mcp__") || name.startsWith("ext__") -> true
             else -> false
         }

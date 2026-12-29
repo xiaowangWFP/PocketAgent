@@ -4,6 +4,7 @@ import android.content.Context
 import android.provider.MediaStore
 import com.pocketagent.core.agent.RiskLevel
 import com.pocketagent.data.db.AppDatabase
+import com.pocketagent.data.db.FileIndexMetaEntity
 import com.pocketagent.tools.AgentTool
 import com.pocketagent.tools.ToolResult
 import kotlinx.coroutines.Dispatchers
@@ -93,9 +94,22 @@ class SearchFilesTool(
 
             // 1. FTS5 + LIKE index search (instant hit on cached docs & OCR text)
             if (searchOcr && query.isNotEmpty()) {
-                val ftsHits = database.searchIndex(query, limit)
+                val rawFtsHits = database.searchIndex(query, (limit * 2).coerceAtMost(120))
+                val candidateHits = rawFtsHits.filter { hit ->
+                    matchesFilters(hit.path, hit.lastModified, extensions, dateFromMs, dateToMs)
+                }
+                val ftsHits = filterAndPruneStaleIndexHits(
+                    hits = candidateHits,
+                    limit = limit,
+                    existsCheck = { path ->
+                        val f = File(path)
+                        f.exists() && f.isFile
+                    },
+                    onPrune = { stalePath ->
+                        database.fileIndexDao().deleteByPath(stalePath)
+                    }
+                )
                 for (hit in ftsHits) {
-                    if (!matchesFilters(hit.path, hit.lastModified, extensions, dateFromMs, dateToMs)) continue
                     val snippet = hit.extractedText?.let { buildSnippet(it, query) }
                     results[hit.path] = MatchItem(
                         path = hit.path,
@@ -300,5 +314,25 @@ class SearchFilesTool(
         val start = (idx - 40).coerceAtLeast(0)
         val end = (idx + query.length + 80).coerceAtMost(text.length)
         return text.substring(start, end).replace('\n', ' ')
+    }
+
+    companion object {
+        internal suspend fun filterAndPruneStaleIndexHits(
+            hits: List<FileIndexMetaEntity>,
+            limit: Int,
+            existsCheck: (String) -> Boolean,
+            onPrune: suspend (String) -> Unit
+        ): List<FileIndexMetaEntity> {
+            val kept = ArrayList<FileIndexMetaEntity>(minOf(hits.size, limit))
+            for (hit in hits) {
+                if (!existsCheck(hit.path)) {
+                    runCatching { onPrune(hit.path) }
+                    continue
+                }
+                kept += hit
+                if (kept.size >= limit) break
+            }
+            return kept
+        }
     }
 }

@@ -87,8 +87,17 @@ class SystemPromptBuilderTest {
         assertFalse(p1.contains("01:20"))
         assertFalse(p1.contains("14:55"))
         assertTrue(p1.contains("2026-12-25"))
-        assertTrue(p1.contains("system_action"))
+        assertTrue(p1.contains("android_intent"))
+        assertTrue(p1.contains("content_provider"))
+        assertTrue(p1.contains("device_control"))
+        assertTrue(p1.contains("pa-tool"))
+        assertFalse(p1.contains("system_action"))
+        assertFalse(p1.contains("app_manager"))
+        assertFalse(p1.contains("media_store"))
+        assertFalse(p1.contains("system_calendar_alarm"))
+        assertFalse(p1.contains("search_contacts"))
         assertTrue(p1.contains("调整单轮最大思考步数"))
+        assertTrue(p1.contains("及时止损与汇报"))
 
         val staticRulesIdx = p1.indexOf("核心规范")
         val dateIdx = p1.indexOf("当前日期：")
@@ -156,5 +165,24 @@ class SystemPromptBuilderTest {
         )
         assertTrue(en.contains("请优先使用与用户当前提问一致的语言输出思考过程"))
         assertFalse(en.contains("当前用户提问语言为中文"))
+    }
+
+    @Test
+    fun buildDefaultPrompt_shizukuActive_appendsDynamicTailOnlyWhenEnabled() {
+        val off = builder.buildDefaultPrompt(
+            hasAllFilesAccess = true,
+            memories = sampleMemories,
+            now = fixedTime,
+            shizukuActive = false
+        )
+        val on = builder.buildDefaultPrompt(
+            hasAllFilesAccess = true,
+            memories = sampleMemories,
+            now = fixedTime,
+            shizukuActive = true
+        )
+        assertFalse(off.contains("Shizuku 提权状态"))
+        assertTrue(on.contains("Shizuku 提权状态"))
+        assertTrue(on.indexOf("核心规范") < on.indexOf("Shizuku 提权状态"))
     }
 }

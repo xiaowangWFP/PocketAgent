@@ -4,7 +4,7 @@
     android:height="108dp"
     android:viewportWidth="216"
     android:viewportHeight="216">
-    <!-- ④ 暗夜大眼猫耳: 24x24 pixel grid mapped at 7 units/px centered inside 66dp safe circle -->
+    <!-- 平眯眼暗夜猫耳: 24x24 pixel grid mapped at 7 units/px centered inside 66dp safe circle -->
     <!-- Cream pixel cat-ear head silhouette -->
     <path
         android:fillColor="#FAF9F5"
@@ -21,14 +21,10 @@
     <path
         android:fillColor="#1F1E1D"
         android:pathData="M73,94H143V143H73Z" />
-    <!-- 2x2 glowing coral pixel eyes -->
+    <!-- 2x1 warm coral flat-squint eyes (— —) -->
     <path
-        android:fillColor="#D97757"
-        android:pathData="M80,101H94V115H80ZM122,101H136V115H122Z" />
-    <!-- 1x1 cream eye glints -->
-    <path
-        android:fillColor="#FAF9F5"
-        android:pathData="M80,101H87V108H80ZM122,101H129V108H122Z" />
+        android:fillColor="#EB8B6B"
+        android:pathData="M80,108H94V115H80ZM122,108H136V115H122Z" />
     <!-- 1x1 soft pink blush cheeks -->
     <path
         android:fillColor="#F4A3AE"

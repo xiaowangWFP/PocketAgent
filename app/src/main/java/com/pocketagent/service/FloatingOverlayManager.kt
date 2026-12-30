@@ -10,21 +10,32 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.Outline
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.text.InputType
+import android.text.SpannableStringBuilder
+import android.text.Spanned
 import android.text.TextUtils
+import android.text.style.BackgroundColorSpan
+import android.text.style.ForegroundColorSpan
+import android.text.style.StyleSpan
+import android.text.style.TypefaceSpan
 import android.util.TypedValue
 import android.view.ActionMode
 import android.view.ContextThemeWrapper
@@ -36,6 +47,7 @@ import android.view.MenuInflater
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.ViewOutlineProvider
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
@@ -43,15 +55,19 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.PopupMenu
 import android.widget.PopupWindow
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import com.pocketagent.R
 import com.pocketagent.core.agent.ApprovalDecision
 import com.pocketagent.core.agent.PendingApproval
 import com.pocketagent.ui.chat.VoiceInputPolicy
+import java.io.File
 import java.util.Locale
 import kotlin.math.abs
 
@@ -66,7 +82,9 @@ class FloatingOverlayManager(
     private val context: Context,
     private val onEmergencyStop: () -> Unit,
     private val onApprovalDecision: (String, ApprovalDecision) -> Unit,
-    private val onSubmitPrompt: (String) -> Unit = {}
+    private val onSubmitPrompt: (String) -> Unit = {},
+    private val onSelectSession: (String) -> Unit = {},
+    private val onCreateNewSession: () -> Unit = {}
 ) {
     private data class ScreenMetrics(
         val screenW: Int,
@@ -117,24 +135,36 @@ class FloatingOverlayManager(
     private var resizeHandleView: ResizeHandleView? = null
     private var bubbleDrawable: SpeechBubbleDrawable? = null
     private var bubbleParams: WindowManager.LayoutParams? = null
+    private var isBubbleWindowAdded: Boolean = false
     private var isBubbleAttached: Boolean = false
 
     private var headerDotView: View? = null
     private var headerLabelView: TextView? = null
+    private var headerChevronView: OverlayChevronIconView? = null
+    private var sessionDropdownView: LinearLayout? = null
+    private var sessionDropdownListContainer: LinearLayout? = null
+    private var isSessionDropdownOpen: Boolean = false
     private var stopBtnView: TextView? = null
     private var statusView: TextView? = null
     private var outputScrollView: MaxHeightScrollView? = null
     private var flexSpacerView: View? = null
-    private var outputTextView: TextView? = null
+    private var messagesContainer: LinearLayout? = null
+    private var renderedMessages: List<OverlayDisplayMessage> = emptyList()
+    private val renderedMessageTextViews: MutableList<TextView?> = mutableListOf()
+    private var activeSelectedTextView: TextView? = null
+    private var cachedAppAvatarDrawable: Drawable? = null
     private var activeActionMode: ActionMode? = null
     private var selectionPopupWindow: PopupWindow? = null
     private var selectionPopupReshowRunnable: Runnable? = null
     private var inputEditView: EditText? = null
-    private var voiceBtnView: TextView? = null
-    private var sendBtnView: TextView? = null
+    private var voiceBtnView: OverlayMicButtonView? = null
+    private var sendBtnView: OverlaySendButtonView? = null
     private var approvalContainer: LinearLayout? = null
     private var approvalTitleView: TextView? = null
     private var approvalSummaryView: TextView? = null
+
+    private var syncedCurrentSessionId: String? = null
+    private var syncedSessions: List<OverlaySessionSummary> = emptyList()
 
     private var activeApprovalId: String? = null
     private var previewHideRunnable: Runnable? = null
@@ -183,8 +213,11 @@ class FloatingOverlayManager(
     private var isListeningVoice: Boolean = false
     private var pendingStatusText: String = "思考中…"
     private var pendingOutputText: String = ""
+    private var lastOutputAppliedAtMs: Long = 0L
+    private var pendingOutputFlushRunnable: Runnable? = null
     private var pendingApproval: PendingApproval? = null
     private var syncedConversationTitle: String? = null
+    private var syncedConversationEntries: List<OverlayChatEntry> = emptyList()
     private var syncedConversationText: String = ""
 
     private var savedMascotX: Int = -1
@@ -211,10 +244,23 @@ class FloatingOverlayManager(
     fun canDrawOverlays(): Boolean =
         Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
 
+    fun syncSessions(currentSessionId: String?, sessions: List<OverlaySessionSummary>) {
+        mainHandler.post {
+            syncedCurrentSessionId = currentSessionId
+            syncedSessions = sessions
+            refreshHeaderTitle()
+            if (isSessionDropdownOpen) {
+                populateSessionDropdownItems()
+            }
+        }
+    }
+
     fun syncConversationSnapshot(sessionTitle: String?, entries: List<OverlayChatEntry>) {
         mainHandler.post {
             syncedConversationTitle = sessionTitle?.trim()?.takeIf { it.isNotEmpty() }
+            syncedConversationEntries = entries.toList()
             syncedConversationText = OverlayConversationFormatter.formatTranscript(entries)
+            refreshHeaderTitle()
             if (previewHideRunnable != null) return@post
             if (!isAgentRunning) {
                 val idleStatus = OverlayConversationFormatter.formatIdleStatus(
@@ -224,20 +270,34 @@ class FloatingOverlayManager(
                 pendingStatusText = idleStatus
                 pendingOutputText = ""
                 if (statusView != null) {
-                    applyStatusText(idleStatus)
+                    applyStatusText(if (syncedConversationEntries.isEmpty()) "新对话 · 直接发消息开始" else "")
                 }
-                if (outputScrollView != null && outputTextView != null) {
-                    applyOutputText(syncedConversationText, scrollToBottom = true)
+                if (outputScrollView != null && messagesContainer != null) {
+                    applyConversationMessages("", scrollToBottom = true)
                 }
             } else {
-                val combined = OverlayConversationFormatter.composeLiveDisplay(
-                    syncedConversationText,
-                    pendingOutputText
-                )
-                if (outputScrollView != null && outputTextView != null) {
-                    applyOutputText(combined, scrollToBottom = true)
+                if (outputScrollView != null && messagesContainer != null) {
+                    applyConversationMessages(pendingOutputText, scrollToBottom = true)
                 }
             }
+        }
+    }
+
+    private fun resolveHeaderTitle(): String = when {
+        activeApprovalId != null -> "待你确认"
+        !syncedConversationTitle.isNullOrBlank() -> syncedConversationTitle!!
+        syncedCurrentSessionId != null -> syncedSessions.firstOrNull { it.id == syncedCurrentSessionId }?.title
+            ?.takeIf { it.isNotBlank() } ?: "新对话"
+        else -> "PocketAgent"
+    }
+
+    private fun refreshHeaderTitle() {
+        val tv = headerLabelView ?: return
+        tv.text = resolveHeaderTitle()
+        if (activeApprovalId != null) {
+            tv.setTextColor(Color.parseColor("#FCD34D"))
+        } else {
+            tv.setTextColor(Color.parseColor("#F5F3EC"))
         }
     }
 
@@ -266,13 +326,7 @@ class FloatingOverlayManager(
                 ensureMascotAttached()
                 stopBtnView?.visibility = View.VISIBLE
                 applyStatusText(pendingStatusText)
-                applyOutputText(
-                    OverlayConversationFormatter.composeLiveDisplay(
-                        syncedConversationText,
-                        pendingOutputText
-                    ),
-                    scrollToBottom = true
-                )
+                applyConversationMessages(pendingOutputText, scrollToBottom = true)
                 if (approval != null) {
                     applyApprovalUi(approval)
                 } else {
@@ -292,7 +346,7 @@ class FloatingOverlayManager(
                 ensureMascotAttached()
                 stopBtnView?.visibility = View.GONE
                 applyStatusText(idleStatus)
-                applyOutputText(syncedConversationText, scrollToBottom = true)
+                applyConversationMessages("", scrollToBottom = true)
                 if (mascotView?.getMascotState() != MascotState.COMPLETED) {
                     mascotView?.setMascotState(MascotState.IDLE)
                 }
@@ -320,21 +374,22 @@ class FloatingOverlayManager(
     fun onAgentRunStarted(initialStatus: String = "思考中…") {
         mainHandler.post {
             cancelPreviewTimer()
+            cancelPendingOutputFlush()
             isAgentRunning = true
             pendingStatusText = initialStatus
             pendingOutputText = ""
+            lastOutputAppliedAtMs = 0L
             pendingApproval = null
             activeApprovalId = null
             if (isAppInForeground) {
-                headerLabelView?.text = "正在执行"
-                headerLabelView?.setTextColor(Color.parseColor("#B8B3A8"))
+                refreshHeaderTitle()
                 (headerDotView?.background as? GradientDrawable)?.setColor(Color.parseColor("#D97757"))
                 approvalContainer?.visibility = View.GONE
                 bubbleDrawable?.setApprovalMode(false)
                 mascotView?.setApprovalAlert(false)
                 applyStatusText(initialStatus)
                 stopBtnView?.visibility = View.VISIBLE
-                applyOutputText(syncedConversationText, scrollToBottom = true)
+                applyConversationMessages("", scrollToBottom = true)
                 mascotView?.setMascotState(MascotState.WORKING)
                 return@post
             }
@@ -344,42 +399,463 @@ class FloatingOverlayManager(
             clearApprovalUi()
             applyStatusText(initialStatus)
             stopBtnView?.visibility = View.VISIBLE
-            applyOutputText(syncedConversationText, scrollToBottom = true)
+            applyConversationMessages("", scrollToBottom = true)
             mascotView?.setMascotState(MascotState.WORKING)
             expandBubble(undock = true)
         }
     }
 
-    fun updateOutput(text: String) {
+    private fun cancelPendingOutputFlush() {
+        pendingOutputFlushRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingOutputFlushRunnable = null
+    }
+
+    fun updateOutput(text: String, immediate: Boolean = false) {
         mainHandler.post {
             pendingOutputText = text
-            applyOutputText(
-                OverlayConversationFormatter.composeLiveDisplay(syncedConversationText, text),
-                scrollToBottom = true
-            )
+            val now = SystemClock.uptimeMillis()
+            val elapsed = now - lastOutputAppliedAtMs
+            val isFirstChunk = renderedMessages.lastOrNull()?.isLive != true
+            if (immediate || isFirstChunk || elapsed >= OUTPUT_THROTTLE_MS) {
+                cancelPendingOutputFlush()
+                lastOutputAppliedAtMs = now
+                applyConversationMessages(text, scrollToBottom = true)
+            } else if (pendingOutputFlushRunnable == null) {
+                val delayMs = (OUTPUT_THROTTLE_MS - elapsed).coerceAtLeast(16L)
+                val flushRunnable = Runnable {
+                    pendingOutputFlushRunnable = null
+                    lastOutputAppliedAtMs = SystemClock.uptimeMillis()
+                    applyConversationMessages(pendingOutputText, scrollToBottom = true)
+                }
+                pendingOutputFlushRunnable = flushRunnable
+                mainHandler.postDelayed(flushRunnable, delayMs)
+            }
         }
     }
 
-    private fun applyOutputText(text: String, scrollToBottom: Boolean) {
+    private fun newAppAvatarDrawable(): Drawable? {
+        val base = cachedAppAvatarDrawable ?: run {
+            val loaded = ContextCompat.getDrawable(context, R.mipmap.ic_launcher_round)
+                ?: ContextCompat.getDrawable(context, R.mipmap.ic_launcher)
+                ?: runCatching { context.packageManager.getApplicationIcon(context.packageName) }.getOrNull()
+            cachedAppAvatarDrawable = loaded
+            loaded
+        } ?: return null
+        return base.constantState?.newDrawable(context.resources)?.mutate() ?: base
+    }
+
+    private fun buildRichSpannable(runs: List<OverlayInlineRun>): CharSequence {
+        val sb = SpannableStringBuilder()
+        for (run in runs) {
+            val start = sb.length
+            when (run) {
+                is OverlayInlineRun.Plain -> sb.append(run.text)
+                is OverlayInlineRun.Bold -> {
+                    sb.append(run.text)
+                    sb.setSpan(StyleSpan(Typeface.BOLD), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    sb.setSpan(ForegroundColorSpan(Color.WHITE), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
+                is OverlayInlineRun.Code -> {
+                    sb.append(" ")
+                    sb.append(run.text)
+                    sb.append(" ")
+                    sb.setSpan(ForegroundColorSpan(Color.parseColor("#F0A384")), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    sb.setSpan(BackgroundColorSpan(Color.parseColor("#FF2D2A26")), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    sb.setSpan(TypefaceSpan("monospace"), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
+            }
+        }
+        return sb
+    }
+
+    private fun openMediaRef(ref: OverlayMediaRef) {
+        val target = ref.target?.trim().orEmpty()
+        if (target.startsWith("http://", ignoreCase = true) || target.startsWith("https://", ignoreCase = true)) {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(target)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            runCatching { context.startActivity(intent) }
+                .onFailure { openMainApp() }
+            return
+        }
+        val candidateFile = when {
+            target.isNotEmpty() && File(target).exists() -> File(target)
+            else -> findMediaFileByTitle(ref.title)
+        }
+        if (candidateFile != null && candidateFile.exists()) {
+            val opened = runCatching {
+                val uri = FileProvider.getUriForFile(
+                    context,
+                    "${context.packageName}.fileprovider",
+                    candidateFile
+                )
+                val mime = when (candidateFile.extension.lowercase(Locale.ROOT)) {
+                    "mp4", "mkv", "mov", "webm", "avi" -> "video/*"
+                    "mp3", "m4a", "wav", "ogg", "flac", "aac" -> "audio/*"
+                    "jpg", "jpeg", "png", "webp", "gif" -> "image/*"
+                    "pdf" -> "application/pdf"
+                    else -> "*/*"
+                }
+                val intent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, mime)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(intent)
+            }.isSuccess
+            if (opened) {
+                collapseBubble()
+                return
+            }
+        }
+        openMainApp()
+    }
+
+    private fun findMediaFileByTitle(title: String): File? {
+        val clean = title.trim()
+        if (clean.isEmpty()) return null
+        val dirs = listOfNotNull(
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
+        )
+        for (dir in dirs) {
+            val files = runCatching { dir.listFiles() }.getOrNull() ?: continue
+            val match = files.firstOrNull { f ->
+                f.isFile && (f.name.equals(clean, ignoreCase = true) || f.nameWithoutExtension.equals(clean, ignoreCase = true))
+            }
+            if (match != null) return match
+        }
+        return null
+    }
+
+    private fun openMainApp() {
+        collapseBubble()
+        val intent = Intent().apply {
+            setClassName(context.packageName, "com.pocketagent.MainActivity")
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+            )
+        }
+        runCatching { context.startActivity(intent) }
+    }
+
+    private fun createSelectableProseTextView(text: CharSequence, isUser: Boolean): TextView {
+        return TextView(ContextThemeWrapper(context, android.R.style.Theme_Material)).apply {
+            this.text = text
+            setTextColor(if (isUser) Color.parseColor("#FFFAF8F2") else Color.parseColor("#FFF2EFE9"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isUser) 12.5f else 13f)
+            setLineSpacing(dp(2).toFloat(), 1.08f)
+            setTextIsSelectable(true)
+            highlightColor = Color.parseColor("#66D97757")
+            if (isUser) {
+                setPadding(dp(12), dp(7), dp(12), dp(7))
+                val rLarge = dp(15).toFloat()
+                val rSmall = dp(4).toFloat()
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#FF362C27"))
+                    cornerRadii = floatArrayOf(rLarge, rLarge, rLarge, rLarge, rSmall, rSmall, rLarge, rLarge)
+                    setStroke(1, Color.parseColor("#4AD97757"))
+                }
+            } else {
+                setPadding(0, dp(1), 0, dp(1))
+                background = null
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                if (isUser) LinearLayout.LayoutParams.WRAP_CONTENT else LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            setOnLongClickListener {
+                activeSelectedTextView = this
+                setWindowFocusable(focusable = true, focusInput = false)
+                false
+            }
+        }
+    }
+
+    private fun createMediaCardView(ref: OverlayMediaRef): View {
+        val glyph = when (ref.kind) {
+            "视频", "视频链接" -> "▶"
+            "音频" -> "♪"
+            "图片" -> "▣"
+            else -> "↗"
+        }
+        val subtitle = when (ref.kind) {
+            "视频" -> "视频文件 · 点击打开"
+            "视频链接" -> "视频链接 · 点击跳转"
+            "音频" -> "音频文件 · 点击播放"
+            "图片" -> "图片文件 · 点击查看"
+            else -> "链接 · 点击打开"
+        }
+        return LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(9), dp(7), dp(9), dp(7))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#FF262421"))
+                cornerRadius = dp(11).toFloat()
+                setStroke(1, Color.parseColor("#1EFFFFFF"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(5)
+                bottomMargin = dp(5)
+            }
+            setOnClickListener { openMediaRef(ref) }
+
+            val iconBox = TextView(context).apply {
+                text = glyph
+                gravity = Gravity.CENTER
+                setTextColor(Color.parseColor("#EB8B6B"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#2CD97757"))
+                    cornerRadius = dp(8).toFloat()
+                }
+                layoutParams = LinearLayout.LayoutParams(dp(28), dp(28)).apply {
+                    marginEnd = dp(9)
+                }
+            }
+            val metaCol = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(8)
+                }
+            }
+            val titleTv = TextView(context).apply {
+                text = ref.title
+                setTextColor(Color.parseColor("#F5F3EC"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                typeface = Typeface.DEFAULT_BOLD
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            val subTv = TextView(context).apply {
+                text = subtitle
+                setTextColor(Color.parseColor("#9A958B"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            metaCol.addView(titleTv)
+            metaCol.addView(subTv)
+
+            val openBtn = TextView(context).apply {
+                text = "打开"
+                setTextColor(Color.parseColor("#F2EFE9"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(dp(9), dp(4), dp(9), dp(4))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#18FFFFFF"))
+                    cornerRadius = dp(8).toFloat()
+                    setStroke(1, Color.parseColor("#1EFFFFFF"))
+                }
+            }
+            addView(iconBox)
+            addView(metaCol)
+            addView(openBtn)
+        }
+    }
+
+    private fun createMessageRowView(msg: OverlayDisplayMessage, isLast: Boolean): Pair<View, TextView?> {
+        val isUser = msg.role == "user"
+        val bottomGap = if (isLast) 0 else dp(11)
+
+        if (isUser) {
+            val messageTv = createSelectableProseTextView(msg.text, isUser = true)
+            val rowView = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.END
+                setPadding(dp(26), 0, 0, 0)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = bottomGap }
+                addView(messageTv)
+            }
+            return rowView to messageTv
+        }
+
+        // Bubble-less Claude-style assistant block with rich markdown + inline media cards
+        val segments = msg.segments.ifEmpty { OverlayConversationFormatter.parseRichSegments(msg.text) }
+        var singleTextTv: TextView? = null
+        val rowView = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.START
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = bottomGap }
+
+            val aiHeader = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(4) }
+            }
+            val avatarSize = dp(18)
+            val avatarView = ImageView(context).apply {
+                contentDescription = "PocketAgent"
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                setImageDrawable(newAppAvatarDrawable())
+                outlineProvider = object : ViewOutlineProvider() {
+                    override fun getOutline(view: View, outline: Outline) {
+                        outline.setRoundRect(0, 0, view.width, view.height, dp(5).toFloat())
+                    }
+                }
+                clipToOutline = true
+                layoutParams = LinearLayout.LayoutParams(avatarSize, avatarSize).apply {
+                    marginEnd = dp(6)
+                }
+            }
+            val nameTv = TextView(context).apply {
+                text = "PocketAgent"
+                setTextColor(Color.parseColor("#ABA69C"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                typeface = Typeface.DEFAULT_BOLD
+            }
+            aiHeader.addView(avatarView)
+            aiHeader.addView(nameTv)
+            addView(aiHeader)
+
+            val textViews = ArrayList<TextView>()
+            segments.forEachIndexed { idx, seg ->
+                when (seg) {
+                    is OverlayContentSegment.TextSegment -> {
+                        val tv = createSelectableProseTextView(buildRichSpannable(seg.runs), isUser = false)
+                        if (idx > 0) {
+                            (tv.layoutParams as? LinearLayout.LayoutParams)?.topMargin = dp(3)
+                        }
+                        addView(tv)
+                        textViews.add(tv)
+                    }
+                    is OverlayContentSegment.MediaCardSegment -> {
+                        addView(createMediaCardView(seg.media))
+                    }
+                }
+            }
+            if (segments.size == 1 && textViews.size == 1) {
+                singleTextTv = textViews.first()
+            }
+        }
+        return rowView to singleTextTv
+    }
+
+    private fun applyConversationMessages(liveOutput: String, scrollToBottom: Boolean) {
+        val messages = OverlayConversationFormatter.buildDisplayMessages(
+            entries = syncedConversationEntries,
+            liveAssistantOutput = liveOutput
+        )
+        applyMessages(messages, scrollToBottom)
+    }
+
+    private fun applyMessages(messages: List<OverlayDisplayMessage>, scrollToBottom: Boolean) {
         val scroll = outputScrollView ?: return
-        val tv = outputTextView ?: return
-        if (text.isBlank()) {
-            if (!tv.text.isNullOrEmpty()) {
+        val container = messagesContainer ?: return
+        val prevVisibility = scroll.visibility
+        val wasAtBottom = isScrollNearBottom(scroll)
+        var changed = false
+
+        if (messages.isEmpty()) {
+            if (renderedMessages.isNotEmpty() || container.childCount > 0) {
                 activeActionMode?.finish()
-                tv.text = ""
+                activeSelectedTextView = null
+                container.removeAllViews()
+                renderedMessageTextViews.clear()
+                renderedMessages = emptyList()
+                changed = true
             }
             scroll.visibility = View.GONE
         } else {
             scroll.visibility = View.VISIBLE
-            val changed = tv.text?.toString() != text
-            if (changed) {
-                tv.text = text
+            val canUpdateLastInPlace = renderedMessages.size == messages.size &&
+                renderedMessageTextViews.size == messages.size &&
+                renderedMessageTextViews.lastOrNull() != null &&
+                (0 until messages.lastIndex).all { renderedMessages[it] == messages[it] } &&
+                renderedMessages.last().role == messages.last().role &&
+                (messages.last().role == "user" || messages.last().segments.size == 1 && messages.last().segments.first() is OverlayContentSegment.TextSegment)
+            val canAppendSingle = messages.size == renderedMessages.size + 1 &&
+                renderedMessages.isNotEmpty() &&
+                renderedMessageTextViews.size == renderedMessages.size &&
+                container.childCount == renderedMessages.size &&
+                (0 until renderedMessages.size).all { renderedMessages[it] == messages[it] }
+
+            when {
+                renderedMessages == messages && container.childCount == messages.size -> Unit
+                canUpdateLastInPlace -> {
+                    val lastMsg = messages.last()
+                    val lastTv = renderedMessageTextViews.last()
+                    if (lastTv != null) {
+                        val renderedText = if (lastMsg.role == "user") {
+                            lastMsg.text
+                        } else {
+                            val seg = lastMsg.segments.firstOrNull() as? OverlayContentSegment.TextSegment
+                            if (seg != null) buildRichSpannable(seg.runs) else lastMsg.text
+                        }
+                        if (lastTv.text?.toString() != renderedText.toString()) {
+                            lastTv.text = renderedText
+                            changed = true
+                        }
+                    }
+                    renderedMessages = messages
+                }
+                canAppendSingle -> {
+                    val prevLastView = container.getChildAt(container.childCount - 1)
+                    (prevLastView?.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                        if (lp.bottomMargin != dp(11)) {
+                            lp.bottomMargin = dp(11)
+                            prevLastView.layoutParams = lp
+                        }
+                    }
+                    val (row, tv) = createMessageRowView(messages.last(), isLast = true)
+                    container.addView(row)
+                    renderedMessageTextViews.add(tv)
+                    renderedMessages = messages
+                    changed = true
+                }
+                else -> {
+                    activeActionMode?.finish()
+                    activeSelectedTextView = null
+                    container.removeAllViews()
+                    renderedMessageTextViews.clear()
+                    messages.forEachIndexed { idx, msg ->
+                        val (row, tv) = createMessageRowView(msg, isLast = idx == messages.lastIndex)
+                        container.addView(row)
+                        renderedMessageTextViews.add(tv)
+                    }
+                    renderedMessages = messages
+                    changed = true
+                }
             }
-            if (scrollToBottom && changed && activeActionMode == null) {
-                scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+            if (scrollToBottom && changed && activeActionMode == null && (wasAtBottom || prevVisibility != View.VISIBLE)) {
+                scroll.post { scrollOutputToBottomImmediate(scroll) }
             }
         }
-        syncBubbleHeightLayout()
+        if (scroll.visibility != prevVisibility) {
+            syncBubbleHeightLayout()
+        }
+    }
+
+    private fun isScrollNearBottom(scroll: ScrollView): Boolean {
+        val child = scroll.getChildAt(0) ?: return true
+        val visibleHeight = (scroll.height - scroll.paddingTop - scroll.paddingBottom).coerceAtLeast(0)
+        return child.bottom - (scroll.scrollY + visibleHeight) <= dp(28)
+    }
+
+    private fun scrollOutputToBottomImmediate(scroll: ScrollView) {
+        val child = scroll.getChildAt(0) ?: return
+        val visibleHeight = (scroll.height - scroll.paddingTop - scroll.paddingBottom).coerceAtLeast(0)
+        val targetY = (child.bottom - visibleHeight).coerceAtLeast(0)
+        if (scroll.scrollY != targetY) {
+            scroll.scrollTo(0, targetY)
+        }
     }
 
     private fun syncBubbleHeightLayout() {
@@ -403,22 +879,22 @@ class FloatingOverlayManager(
         if (customHeight) {
             scroll.maxHeightPx = Int.MAX_VALUE
             val lp = scroll.layoutParams as? LinearLayout.LayoutParams
-            if (lp == null || lp.height != 0 || lp.weight != 1f) {
+            if (lp == null || lp.height != 0 || lp.weight != 1f || lp.topMargin != dp(3)) {
                 scroll.layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     0,
                     1f
-                ).apply { topMargin = dp(6) }
+                ).apply { topMargin = dp(3) }
             }
             spacer?.visibility = if (scroll.visibility == View.VISIBLE) View.GONE else View.VISIBLE
         } else {
-            scroll.maxHeightPx = dp(168)
+            scroll.maxHeightPx = dp(210)
             val lp = scroll.layoutParams as? LinearLayout.LayoutParams
-            if (lp == null || lp.height != LinearLayout.LayoutParams.WRAP_CONTENT || lp.weight != 0f) {
+            if (lp == null || lp.height != LinearLayout.LayoutParams.WRAP_CONTENT || lp.weight != 0f || lp.topMargin != dp(3)) {
                 scroll.layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = dp(6) }
+                ).apply { topMargin = dp(3) }
             }
             spacer?.visibility = View.GONE
         }
@@ -429,19 +905,22 @@ class FloatingOverlayManager(
 
     fun onAgentRunFinished(summaryStatus: String = "已完成", celebrate: Boolean = true) {
         mainHandler.post {
+            cancelPendingOutputFlush()
             isAgentRunning = false
             pendingStatusText = summaryStatus
             pendingApproval = null
             stopBtnView?.visibility = View.GONE
             if (persistentMode || isBubbleAttached || isMascotAttached) {
-                headerLabelView?.text = "PocketAgent"
+                refreshHeaderTitle()
                 if (activeApprovalId == null) {
-                    headerLabelView?.setTextColor(Color.parseColor("#B8B3A8"))
                     (headerDotView?.background as? GradientDrawable)?.setColor(Color.parseColor("#D97757"))
                 }
-                applyStatusText(summaryStatus)
+                applyStatusText(if (summaryStatus == "已完成" && syncedConversationEntries.isNotEmpty()) "" else summaryStatus)
                 if (pendingOutputText.isBlank()) {
-                    applyOutputText(syncedConversationText, scrollToBottom = true)
+                    applyConversationMessages("", scrollToBottom = true)
+                } else {
+                    lastOutputAppliedAtMs = SystemClock.uptimeMillis()
+                    applyConversationMessages(pendingOutputText, scrollToBottom = true)
                 }
                 if (celebrate && isMascotAttached) {
                     mascotView?.triggerCompletedCelebration(MascotAnimationMath.DEFAULT_CELEBRATION_DURATION_MS)
@@ -461,9 +940,7 @@ class FloatingOverlayManager(
     fun updateStatus(status: String) {
         mainHandler.post {
             pendingStatusText = status
-            if (activeApprovalId == null && isAgentRunning) {
-                headerLabelView?.text = "正在执行"
-            }
+            refreshHeaderTitle()
             applyStatusText(status)
             if (isAgentRunning) {
                 mascotView?.setMascotState(MascotState.WORKING)
@@ -499,8 +976,7 @@ class FloatingOverlayManager(
     private fun clearApprovalUi() {
         activeApprovalId = null
         approvalContainer?.visibility = View.GONE
-        headerLabelView?.text = if (isAgentRunning) "正在执行" else "PocketAgent"
-        headerLabelView?.setTextColor(Color.parseColor("#B8B3A8"))
+        refreshHeaderTitle()
         (headerDotView?.background as? GradientDrawable)?.setColor(Color.parseColor("#D97757"))
         bubbleDrawable?.setApprovalMode(false)
         mascotView?.setApprovalAlert(false)
@@ -521,12 +997,19 @@ class FloatingOverlayManager(
             val previewMsg = "差分预览：待机眨眼 → 翻书记录 → 完成笑脸"
             ensureViewsCreated(previewMsg, headerLabel = "PocketAgent")
             ensureMascotAttached()
-            headerLabelView?.text = "PocketAgent"
+            refreshHeaderTitle()
             applyStatusText("① 常态挂机：自然眨眼中…")
             stopBtnView?.visibility = if (isAgentRunning) View.VISIBLE else View.GONE
-            outputTextView?.text = "空闲时小猫会自然眨眼；执行任务时左下角出现书本与小笔持续书写；任务完成会切到笑眼上下晃动约 2 秒后恢复常态。"
-            outputScrollView?.visibility = View.VISIBLE
-            syncBubbleHeightLayout()
+            applyMessages(
+                listOf(
+                    OverlayDisplayMessage(role = "user", text = "悬浮窗样式预览"),
+                    OverlayDisplayMessage(
+                        role = "assistant",
+                        text = "空闲时小猫会自然眨眼；执行任务时左下角出现书本与小笔持续书写；任务完成会切到笑眼上下晃动约 2 秒后恢复常态。"
+                    )
+                ),
+                scrollToBottom = true
+            )
             mascotView?.setMascotState(MascotState.IDLE)
             expandBubble(undock = true)
 
@@ -556,7 +1039,7 @@ class FloatingOverlayManager(
                             syncedConversationText.isNotEmpty()
                         )
                         applyStatusText(idleStatus)
-                        applyOutputText(syncedConversationText, scrollToBottom = true)
+                        applyConversationMessages("", scrollToBottom = true)
                         collapseBubble()
                     } else if (isAppInForeground) {
                         collapseBubble()
@@ -573,6 +1056,7 @@ class FloatingOverlayManager(
     fun hide() {
         mainHandler.post {
             cancelPreviewTimer()
+            cancelPendingOutputFlush()
             isAgentRunning = false
             pendingOutputText = ""
             pendingApproval = null
@@ -582,8 +1066,12 @@ class FloatingOverlayManager(
 
     private fun dp(v: Int): Int = (v * context.resources.displayMetrics.density).toInt()
 
+    private fun bubbleEdgePadPx(): Int = dp(12)
+
+    private fun bubbleTailWidthPx(): Int = dp(6)
+
     private fun readScreenMetrics(): ScreenMetrics {
-        val edgePad = dp(8)
+        val edgePad = 5
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && windowManager != null) {
             val metrics = windowManager.maximumWindowMetrics
             val bounds = metrics.bounds
@@ -741,7 +1229,8 @@ class FloatingOverlayManager(
             dockAnimator?.cancel()
             dismissSelectionPopup()
         }
-        if (mLp.x != targetX || mLp.y != targetY) {
+        val mascotMoved = mLp.x != targetX || mLp.y != targetY
+        if (mascotMoved) {
             mLp.x = targetX
             mLp.y = targetY
             runCatching { windowManager?.updateViewLayout(mascot, mLp) }
@@ -752,7 +1241,7 @@ class FloatingOverlayManager(
             targetX
         }
         savedMascotY = targetY
-        if (isBubbleAttached) {
+        if (isBubbleAttached && (metricsChanged || mascotMoved)) {
             repositionBubble(keepCurrentTop = false)
         }
     }
@@ -761,6 +1250,23 @@ class FloatingOverlayManager(
         val mascot = mascotView ?: return
         val lp = mascotParams ?: return
         if (isMascotAttached) return
+        val bubble = bubbleContainer
+        val bLp = bubbleParams
+        if (bubble != null && bLp != null && !isBubbleWindowAdded) {
+            bubble.visibility = View.GONE
+            bLp.x = 0
+            bLp.y = 0
+            bLp.width = 1
+            bLp.height = 1
+            bLp.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+            runCatching {
+                windowManager?.addView(bubble, bLp)
+                isBubbleWindowAdded = true
+                isBubbleAttached = false
+            }
+        }
         val m = readScreenMetrics()
         val (x, y) = resolveInitialMascotPosition(m, dp(MASCOT_SIZE_DP))
         lp.x = x
@@ -769,6 +1275,8 @@ class FloatingOverlayManager(
         savedMascotY = y
         lastScreenMetrics = m
         isDocked = false
+        mascot.setDocked(false)
+        mascot.setBubbleOpen(false)
         mascot.alpha = 1f
         runCatching {
             windowManager?.addView(mascot, lp)
@@ -821,17 +1329,23 @@ class FloatingOverlayManager(
         val drawable = bubbleDrawable ?: return
         drawable.setTailSide(placement.tailOnRight)
         drawable.setTailCenterY(placement.tailCenterYInBubble)
-        val leftPad = if (placement.tailOnRight) dp(12) else dp(20)
-        val rightPad = if (placement.tailOnRight) dp(20) else dp(12)
-        if (content.paddingLeft != leftPad || content.paddingRight != rightPad) {
-            content.setPadding(leftPad, dp(9), rightPad, dp(10))
+        val edgePad = bubbleEdgePadPx()
+        val tailPad = bubbleTailWidthPx() + edgePad
+        val leftPad = if (placement.tailOnRight) edgePad else tailPad
+        val rightPad = if (placement.tailOnRight) tailPad else edgePad
+        if (content.paddingLeft != leftPad ||
+            content.paddingTop != edgePad ||
+            content.paddingRight != rightPad ||
+            content.paddingBottom != edgePad
+        ) {
+            content.setPadding(leftPad, edgePad, rightPad, edgePad)
         }
-        val handle = resizeHandleView
-        val hLp = handle?.layoutParams as? FrameLayout.LayoutParams
-        val desiredLeftMargin = if (placement.tailOnRight) 0 else dp(8)
-        if (handle != null && hLp != null && hLp.leftMargin != desiredLeftMargin) {
-            hLp.leftMargin = desiredLeftMargin
-            handle.layoutParams = hLp
+        val dd = sessionDropdownView
+        val ddLp = dd?.layoutParams as? FrameLayout.LayoutParams
+        val desiredDdLeft = if (placement.tailOnRight) edgePad else tailPad
+        if (dd != null && ddLp != null && ddLp.leftMargin != desiredDdLeft) {
+            ddLp.leftMargin = desiredDdLeft
+            dd.layoutParams = ddLp
         }
     }
 
@@ -845,6 +1359,7 @@ class FloatingOverlayManager(
         if (isDocked && undock) {
             dockAnimator?.cancel()
             isDocked = false
+            mascot.setDocked(false)
             mascot.alpha = 1f
             val m = readScreenMetrics()
             lastScreenMetrics = m
@@ -856,22 +1371,14 @@ class FloatingOverlayManager(
 
         if (previewHideRunnable == null) {
             if (!isAgentRunning) {
-                val idleStatus = OverlayConversationFormatter.formatIdleStatus(
-                    syncedConversationTitle,
-                    syncedConversationText.isNotEmpty()
-                )
-                headerLabelView?.text = "PocketAgent"
+                refreshHeaderTitle()
                 stopBtnView?.visibility = View.GONE
-                applyStatusText(idleStatus)
-                applyOutputText(syncedConversationText, scrollToBottom = true)
+                applyStatusText(if (syncedConversationEntries.isEmpty()) "新对话 · 直接发消息开始" else "")
+                applyConversationMessages("", scrollToBottom = true)
             } else {
-                applyOutputText(
-                    OverlayConversationFormatter.composeLiveDisplay(
-                        syncedConversationText,
-                        pendingOutputText
-                    ),
-                    scrollToBottom = true
-                )
+                refreshHeaderTitle()
+                applyStatusText(pendingStatusText)
+                applyConversationMessages(pendingOutputText, scrollToBottom = true)
             }
         }
 
@@ -884,12 +1391,22 @@ class FloatingOverlayManager(
             applyBubbleTailAppearance(placement)
             bLp.x = placement.windowX
             bLp.y = placement.windowY
-            bLp.flags = bLp.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+            bLp.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
             runCatching {
-                windowManager?.addView(bubble, bLp)
+                bubble.visibility = View.VISIBLE
+                if (isBubbleWindowAdded) {
+                    windowManager?.updateViewLayout(bubble, bLp)
+                } else {
+                    windowManager?.addView(bubble, bLp)
+                    isBubbleWindowAdded = true
+                }
                 isBubbleAttached = true
+                mascot.setBubbleOpen(true, glanceRight = !placement.tailOnRight)
                 if (outputScrollView?.visibility == View.VISIBLE) {
-                    outputScrollView?.post { outputScrollView?.fullScroll(View.FOCUS_DOWN) }
+                    outputScrollView?.let { scroll -> scroll.post { scrollOutputToBottomImmediate(scroll) } }
                 }
             }
         } else {
@@ -906,6 +1423,7 @@ class FloatingOverlayManager(
         val targetH = resolveBubbleHeightPx(m)
         val placement = computeBubblePlacementForCurrentState(keepCurrentTop = keepCurrentTop) ?: return
         applyBubbleTailAppearance(placement)
+        mascotView?.setBubbleOpen(true, glanceRight = !placement.tailOnRight)
         if (bLp.x != placement.windowX || bLp.y != placement.windowY || bLp.width != targetW || bLp.height != targetH) {
             bLp.x = placement.windowX
             bLp.y = placement.windowY
@@ -916,21 +1434,124 @@ class FloatingOverlayManager(
     }
 
     private fun collapseBubble() {
+        dismissSessionDropdown()
         setWindowFocusable(false)
         stopVoiceRecognition(resetLabel = true)
+        mascotView?.setBubbleOpen(false)
         val bubble = bubbleContainer ?: return
         if (!isBubbleAttached) return
         isBubbleAttached = false
-        runCatching { windowManager?.removeViewImmediate(bubble) }
-            .onFailure { runCatching { windowManager?.removeView(bubble) } }
+        bubble.visibility = View.GONE
+        val bLp = bubbleParams
+        if (bLp != null && isBubbleWindowAdded) {
+            bLp.width = 1
+            bLp.height = 1
+            bLp.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+            runCatching { windowManager?.updateViewLayout(bubble, bLp) }
+        }
+    }
+
+    private fun toggleSessionDropdown() {
+        if (isSessionDropdownOpen) {
+            dismissSessionDropdown()
+        } else {
+            showSessionDropdown()
+        }
+    }
+
+    private fun showSessionDropdown() {
+        val dd = sessionDropdownView ?: return
+        populateSessionDropdownItems()
+        dd.visibility = View.VISIBLE
+        dd.alpha = 0f
+        dd.animate().alpha(1f).setDuration(140L).start()
+        isSessionDropdownOpen = true
+        headerChevronView?.setExpanded(true)
+    }
+
+    private fun dismissSessionDropdown() {
+        if (!isSessionDropdownOpen && sessionDropdownView?.visibility != View.VISIBLE) return
+        isSessionDropdownOpen = false
+        headerChevronView?.setExpanded(false)
+        sessionDropdownView?.animate()?.cancel()
+        sessionDropdownView?.visibility = View.GONE
+    }
+
+    private fun populateSessionDropdownItems() {
+        val list = sessionDropdownListContainer ?: return
+        list.removeAllViews()
+        if (syncedSessions.isEmpty()) {
+            val emptyTv = TextView(context).apply {
+                text = "暂无历史对话"
+                setTextColor(Color.parseColor("#8C877D"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+            }
+            list.addView(emptyTv)
+            return
+        }
+        syncedSessions.forEach { sess ->
+            val isActive = sess.id == syncedCurrentSessionId
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(10), dp(7), dp(10), dp(7))
+                background = GradientDrawable().apply {
+                    setColor(if (isActive) Color.parseColor("#18FFFFFF") else Color.TRANSPARENT)
+                    cornerRadius = dp(8).toFloat()
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(2) }
+                setOnClickListener {
+                    dismissSessionDropdown()
+                    if (!isActive) {
+                        onSelectSession(sess.id)
+                    }
+                }
+            }
+            val titleTv = TextView(context).apply {
+                text = sess.title.ifBlank { "未命名对话" }
+                setTextColor(if (isActive) Color.parseColor("#FAF8F2") else Color.parseColor("#B8B4AA"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                if (isActive) typeface = Typeface.DEFAULT_BOLD
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(6)
+                }
+            }
+            row.addView(titleTv)
+            if (isActive) {
+                val checkTv = TextView(context).apply {
+                    text = "✓"
+                    setTextColor(Color.parseColor("#EB8B6B"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    typeface = Typeface.DEFAULT_BOLD
+                }
+                row.addView(checkTv)
+            }
+            list.addView(row)
+        }
     }
 
     private fun applyStatusText(newText: String) {
         val tv = statusView ?: return
-        if (tv.text?.toString() == newText) return
+        val trimmed = newText.trim()
+        if (trimmed.isEmpty()) {
+            tv.animate().cancel()
+            tv.text = ""
+            tv.visibility = View.GONE
+            return
+        }
+        tv.visibility = View.VISIBLE
+        if (tv.text?.toString() == trimmed) return
         tv.animate().cancel()
         tv.alpha = 0.55f
-        tv.text = newText
+        tv.text = trimmed
         tv.animate().alpha(1f).setDuration(160L).start()
     }
 
@@ -983,7 +1604,7 @@ class FloatingOverlayManager(
         } else {
             hideSoftKeyboard()
             inputEditView?.clearFocus()
-            outputTextView?.clearFocus()
+            activeSelectedTextView?.clearFocus()
         }
     }
 
@@ -1003,6 +1624,12 @@ class FloatingOverlayManager(
     ): ActionMode? {
         activeActionMode?.finish()
         dismissSelectionPopup()
+        if (targetView is TextView) {
+            activeSelectedTextView = targetView
+        }
+        if (targetView !== inputEditView) {
+            setWindowFocusable(focusable = true, focusInput = false)
+        }
         val themedCtx = ContextThemeWrapper(context, android.R.style.Theme_Material)
         val menu = PopupMenu(themedCtx, targetView).menu
         val inflater = MenuInflater(themedCtx)
@@ -1311,6 +1938,7 @@ class FloatingOverlayManager(
         val mLp = mascotParams ?: return
         collapseBubble()
         isDocked = true
+        mascot.setDocked(true)
         mascot.alpha = 0.78f
         val m = readScreenMetrics()
         lastScreenMetrics = m
@@ -1432,16 +2060,8 @@ class FloatingOverlayManager(
 
     private fun updateVoiceButtonStyle(listening: Boolean) {
         val btn = voiceBtnView ?: return
-        btn.text = if (listening) "停止" else "语音"
-        btn.setTextColor(if (listening) Color.parseColor("#FCA5A5") else Color.parseColor("#E5E0D6"))
-        btn.background = GradientDrawable().apply {
-            setColor(if (listening) Color.parseColor("#FF4A2525") else Color.parseColor("#FF32312C"))
-            cornerRadius = dp(10).toFloat()
-            setStroke(
-                dp(1),
-                if (listening) Color.parseColor("#CCEF4444") else Color.parseColor("#33FFFFFF")
-            )
-        }
+        btn.setListening(listening)
+        btn.contentDescription = if (listening) "停止录音" else "语音输入"
     }
 
     private val voiceListener = object : RecognitionListener {
@@ -1529,6 +2149,7 @@ class FloatingOverlayManager(
     }
 
     private fun hideInternal() {
+        cancelPendingOutputFlush()
         pendingReconcileRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingReconcileRunnable = null
         unregisterDisplayObservers()
@@ -1547,8 +2168,9 @@ class FloatingOverlayManager(
         mascotView?.stopAnimation()
 
         bubbleContainer?.let { bubble ->
-            if (isBubbleAttached) {
+            if (isBubbleWindowAdded || isBubbleAttached) {
                 isBubbleAttached = false
+                isBubbleWindowAdded = false
                 runCatching { windowManager?.removeViewImmediate(bubble) }
                     .onFailure { runCatching { windowManager?.removeView(bubble) } }
             }
@@ -1570,11 +2192,19 @@ class FloatingOverlayManager(
         bubbleParams = null
         headerDotView = null
         headerLabelView = null
+        headerChevronView = null
+        sessionDropdownView = null
+        sessionDropdownListContainer = null
+        isSessionDropdownOpen = false
         stopBtnView = null
         statusView = null
         outputScrollView = null
         flexSpacerView = null
-        outputTextView = null
+        messagesContainer = null
+        renderedMessages = emptyList()
+        renderedMessageTextViews.clear()
+        activeSelectedTextView = null
+        cachedAppAvatarDrawable = null
         inputEditView = null
         voiceBtnView = null
         sendBtnView = null
@@ -1597,7 +2227,9 @@ class FloatingOverlayManager(
     ) : FrameLayout(context) {
         override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
             if (ev.action == MotionEvent.ACTION_OUTSIDE) {
-                onOutsideTouch()
+                if (isWindowFocusable()) {
+                    onOutsideTouch()
+                }
                 return false
             }
             return super.dispatchTouchEvent(ev)
@@ -1655,7 +2287,10 @@ class FloatingOverlayManager(
         val bubbleBg = SpeechBubbleDrawable(density)
         val bubble = OverlayBubbleFrameLayout(
             context = themedContext,
-            onOutsideTouch = { setWindowFocusable(false) },
+            onOutsideTouch = {
+                dismissSessionDropdown()
+                setWindowFocusable(false)
+            },
             isWindowFocusable = {
                 val flags = bubbleParams?.flags ?: WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                 (flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) == 0
@@ -1666,13 +2301,15 @@ class FloatingOverlayManager(
             }
         ).apply {
             background = bubbleBg
+            setPadding(0, 0, 0, 0)
             elevation = dp(6).toFloat()
             clipChildren = false
             clipToPadding = false
         }
+        val edgePad = bubbleEdgePadPx()
         val bubbleContent = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(9), dp(20), dp(10))
+            setPadding(edgePad, edgePad, bubbleTailWidthPx() + edgePad, edgePad)
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 if (savedBubbleHeightDp > 0) {
@@ -1686,10 +2323,26 @@ class FloatingOverlayManager(
         val headerRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(8))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
+        }
+
+        val sessionPill = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), dp(5), dp(8), dp(5))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#12FFFFFF"))
+                cornerRadius = dp(10).toFloat()
+                setStroke(1, Color.parseColor("#1AFFFFFF"))
+            }
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
+            setOnClickListener { toggleSessionDropdown() }
         }
 
         val dot = View(context).apply {
@@ -1697,38 +2350,49 @@ class FloatingOverlayManager(
                 shape = GradientDrawable.OVAL
                 setColor(Color.parseColor("#D97757"))
             }
-            layoutParams = LinearLayout.LayoutParams(dp(6), dp(6)).apply {
-                marginEnd = dp(6)
+            layoutParams = LinearLayout.LayoutParams(dp(7), dp(7)).apply {
+                marginEnd = dp(7)
             }
         }
 
         val headerTv = TextView(context).apply {
-            text = headerLabel
-            setTextColor(Color.parseColor("#B8B3A8"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            text = resolveHeaderTitle().ifBlank { headerLabel }
+            setTextColor(Color.parseColor("#F5F3EC"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(8)
+                marginEnd = dp(4)
             }
         }
+
+        val headerChevron = OverlayChevronIconView(context).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(13), dp(13))
+        }
+
+        sessionPill.addView(dot)
+        sessionPill.addView(headerTv)
+        sessionPill.addView(headerChevron)
 
         val stopBtn = TextView(context).apply {
             text = "停止"
             setTextColor(Color.parseColor("#FCA5A5"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.DEFAULT_BOLD
             visibility = if (isAgentRunning) View.VISIBLE else View.GONE
-            setPadding(dp(8), dp(2), dp(8), dp(2))
+            setPadding(dp(9), dp(4), dp(9), dp(4))
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#FF462323"))
-                cornerRadius = dp(10).toFloat()
+                cornerRadius = dp(999).toFloat()
                 setStroke(dp(1), Color.parseColor("#CCEF4444"))
             }
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
-                marginEnd = dp(5)
+                marginEnd = dp(6)
             }
             setOnClickListener {
                 onEmergencyStop()
@@ -1739,40 +2403,36 @@ class FloatingOverlayManager(
         }
 
         val openAppBtn = TextView(context).apply {
-            text = "返回"
-            contentDescription = "返回应用"
-            setTextColor(Color.parseColor("#E5E0D6"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            text = "↗ 全屏"
+            contentDescription = "在主应用全屏打开"
+            setTextColor(Color.parseColor("#DDD9D0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(8), dp(2), dp(8), dp(2))
+            setPadding(dp(9), dp(4), dp(9), dp(4))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#FF32312C"))
-                cornerRadius = dp(10).toFloat()
-                setStroke(dp(1), Color.parseColor("#33FFFFFF"))
+                setColor(Color.parseColor("#14FFFFFF"))
+                cornerRadius = dp(999).toFloat()
+                setStroke(1, Color.parseColor("#1CFFFFFF"))
             }
-            setOnClickListener {
-                collapseBubble()
-                val intent = Intent().apply {
-                    setClassName(context.packageName, "com.pocketagent.MainActivity")
-                    addFlags(
-                        Intent.FLAG_ACTIVITY_NEW_TASK or
-                            Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                            Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
-                    )
-                }
-                runCatching { context.startActivity(intent) }
-            }
+            setOnClickListener { openMainApp() }
         }
 
-        headerRow.addView(dot)
-        headerRow.addView(headerTv)
+        headerRow.addView(sessionPill)
         headerRow.addView(stopBtn)
         headerRow.addView(openAppBtn)
         bubbleContent.addView(headerRow)
 
+        val headerDivider = View(context).apply {
+            setBackgroundColor(Color.parseColor("#14FFFFFF"))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1)
+        }
+        bubbleContent.addView(headerDivider)
+
         val status = TextView(context).apply {
-            text = initialStatus
-            setTextColor(Color.parseColor("#D6D3CD"))
+            val showInitial = initialStatus.isNotBlank() && !initialStatus.startsWith("当前对话")
+            text = if (showInitial) initialStatus else ""
+            visibility = if (showInitial) View.VISIBLE else View.GONE
+            setTextColor(Color.parseColor("#ABA69C"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
@@ -1781,46 +2441,34 @@ class FloatingOverlayManager(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
-                topMargin = dp(4)
+                topMargin = dp(6)
             }
         }
         bubbleContent.addView(status)
 
-        val outputScroll = MaxHeightScrollView(themedContext, dp(168)).apply {
+        val outputScroll = MaxHeightScrollView(themedContext, dp(224)).apply {
             visibility = View.GONE
             isVerticalScrollBarEnabled = true
+            isVerticalFadingEdgeEnabled = true
+            setFadingEdgeLength(dp(18))
             overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
-                topMargin = dp(6)
+                topMargin = dp(4)
             }
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#FF191816"))
-                cornerRadius = dp(10).toFloat()
-                setStroke(dp(1), Color.parseColor("#24FFFFFF"))
-            }
-            setPadding(dp(8), dp(6), dp(8), dp(6))
+            background = null
+            setPadding(dp(2), dp(8), dp(2), dp(6))
         }
-        val outputTv = TextView(themedContext).apply {
-            setTextColor(Color.parseColor("#F7F5F0"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            setLineSpacing(dp(2).toFloat(), 1f)
-            setTextIsSelectable(true)
-            highlightColor = Color.parseColor("#66D97757")
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
+        val msgContainer = LinearLayout(themedContext).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
             )
-            setOnTouchListener { _, event ->
-                if (event.action == MotionEvent.ACTION_DOWN) {
-                    setWindowFocusable(focusable = true, focusInput = false)
-                }
-                false
-            }
         }
-        outputScroll.addView(outputTv)
+        outputScroll.addView(msgContainer)
         bubbleContent.addView(outputScroll)
 
         val flexSpacer = View(context).apply {
@@ -1919,6 +2567,14 @@ class FloatingOverlayManager(
         aprContainer.addView(btnRow)
         bubbleContent.addView(aprContainer)
 
+        val footerDivider = View(context).apply {
+            setBackgroundColor(Color.parseColor("#12FFFFFF"))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1).apply {
+                topMargin = dp(6)
+            }
+        }
+        bubbleContent.addView(footerDivider)
+
         val inputRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1929,30 +2585,46 @@ class FloatingOverlayManager(
                 topMargin = dp(8)
             }
         }
+
+        val resizeHandle = ResizeHandleView(context).apply {
+            contentDescription = "拖动调整对话框大小"
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply {
+                marginEnd = dp(8)
+            }
+        }
+
+        val inputPill = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(3), dp(4), dp(3))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#FF2A2825"))
+                cornerRadius = dp(18).toFloat()
+                setStroke(1, Color.parseColor("#22FFFFFF"))
+            }
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
         val inputEdit = EditText(themedContext).apply {
             hint = "发消息…"
-            setHintTextColor(Color.parseColor("#8C877D"))
+            setHintTextColor(Color.parseColor("#8E897F"))
             setTextColor(Color.parseColor("#F7F5F0"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             maxLines = 3
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
             imeOptions = EditorInfo.IME_ACTION_SEND
-            setPadding(dp(12), dp(6), dp(10), dp(6))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#FF2B2A26"))
-                cornerRadius = dp(12).toFloat()
-                setStroke(dp(1), Color.parseColor("#38FFFFFF"))
-            }
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(5)
-            }
+            setPadding(0, dp(4), dp(6), dp(4))
+            background = null
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             setOnTouchListener { _, event ->
-                if (event.action == MotionEvent.ACTION_DOWN || event.action == MotionEvent.ACTION_UP) {
+                if (event.action == MotionEvent.ACTION_DOWN) {
+                    dismissSessionDropdown()
                     setWindowFocusable(true)
                 }
                 false
             }
             setOnClickListener {
+                dismissSessionDropdown()
                 setWindowFocusable(true)
             }
             setOnEditorActionListener { _, actionId, _ ->
@@ -1964,64 +2636,100 @@ class FloatingOverlayManager(
                 }
             }
         }
-        val voiceBtn = TextView(context).apply {
-            text = "语音"
-            maxLines = 1
-            isSingleLine = true
-            gravity = Gravity.CENTER
-            setTextColor(Color.parseColor("#E5E0D6"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(8), dp(6), dp(8), dp(6))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#FF32312C"))
-                cornerRadius = dp(10).toFloat()
-                setStroke(dp(1), Color.parseColor("#33FFFFFF"))
+
+        val voiceBtn = OverlayMicButtonView(context).apply {
+            contentDescription = "语音输入"
+            layoutParams = LinearLayout.LayoutParams(dp(28), dp(28)).apply {
+                marginEnd = dp(4)
             }
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                marginEnd = dp(5)
+            setOnClickListener {
+                dismissSessionDropdown()
+                toggleVoiceInput()
             }
-            setOnClickListener { toggleVoiceInput() }
         }
-        val sendBtn = TextView(context).apply {
-            text = "发送"
-            maxLines = 1
-            isSingleLine = true
-            minWidth = dp(40)
-            gravity = Gravity.CENTER
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(9), dp(6), dp(9), dp(6))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#D97757"))
-                cornerRadius = dp(10).toFloat()
+
+        val sendBtn = OverlaySendButtonView(context).apply {
+            contentDescription = "发送"
+            layoutParams = LinearLayout.LayoutParams(dp(28), dp(28))
+            setOnClickListener {
+                dismissSessionDropdown()
+                submitCurrentInput()
             }
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-            setOnClickListener { submitCurrentInput() }
         }
-        inputRow.addView(inputEdit)
-        inputRow.addView(voiceBtn)
-        inputRow.addView(sendBtn)
+
+        inputPill.addView(inputEdit)
+        inputPill.addView(voiceBtn)
+        inputPill.addView(sendBtn)
+        inputRow.addView(resizeHandle)
+        inputRow.addView(inputPill)
         bubbleContent.addView(inputRow)
         bubble.addView(bubbleContent)
 
-        val resizeHandle = ResizeHandleView(context).apply {
-            contentDescription = "拖动调整对话框大小"
-            elevation = dp(8).toFloat()
+        // In-window session switcher dropdown (anchored right below header pill)
+        val dropdownCard = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            elevation = dp(10).toFloat()
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#FA272522"))
+                cornerRadius = dp(14).toFloat()
+                setStroke(1, Color.parseColor("#29FFFFFF"))
+            }
             layoutParams = FrameLayout.LayoutParams(
-                dp(22),
-                dp(22),
-                Gravity.BOTTOM or Gravity.START
+                dp(224),
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.START
+            ).apply {
+                topMargin = dp(46)
+                leftMargin = edgePad
+            }
+        }
+        val newChatBtn = TextView(context).apply {
+            text = "+  开启新对话"
+            setTextColor(Color.parseColor("#EB8B6B"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#22D97757"))
+                cornerRadius = dp(9).toFloat()
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            setOnClickListener {
+                dismissSessionDropdown()
+                onCreateNewSession()
+            }
+        }
+        val ddDivider = View(context).apply {
+            setBackgroundColor(Color.parseColor("#16FFFFFF"))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1).apply {
+                topMargin = dp(5)
+                bottomMargin = dp(3)
+            }
+        }
+        val ddScroll = MaxHeightScrollView(themedContext, dp(180)).apply {
+            isVerticalScrollBarEnabled = true
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
             )
         }
-        bubble.addView(resizeHandle)
+        val ddListContainer = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        ddScroll.addView(ddListContainer)
+        dropdownCard.addView(newChatBtn)
+        dropdownCard.addView(ddDivider)
+        dropdownCard.addView(ddScroll)
+        bubble.addView(dropdownCard)
 
         val mascot = PixelMascotAvatarView(context).apply {
             setMascotState(if (isAgentRunning) MascotState.WORKING else MascotState.IDLE)
@@ -2126,6 +2834,7 @@ class FloatingOverlayManager(
                                 dockToEdge()
                             } else {
                                 isDocked = false
+                                mascot.setDocked(false)
                                 mascot.alpha = 1f
                                 val (clampedX, clampedY) = OverlayPositionCalculator.clampMascotPosition(
                                     x = lp.x,
@@ -2319,11 +3028,16 @@ class FloatingOverlayManager(
         bubbleParams = bLp
         headerDotView = dot
         headerLabelView = headerTv
+        headerChevronView = headerChevron
+        sessionDropdownView = dropdownCard
+        sessionDropdownListContainer = ddListContainer
         stopBtnView = stopBtn
         statusView = status
         outputScrollView = outputScroll
         flexSpacerView = flexSpacer
-        outputTextView = outputTv
+        messagesContainer = msgContainer
+        renderedMessages = emptyList()
+        renderedMessageTextViews.clear()
         inputEditView = inputEdit
         voiceBtnView = voiceBtn
         sendBtnView = sendBtn
@@ -2346,5 +3060,6 @@ class FloatingOverlayManager(
         private const val MAX_BUBBLE_WIDTH_DP = 380
         private const val MIN_BUBBLE_HEIGHT_DP = 156
         private const val BUBBLE_GAP_DP = 4
+        private const val OUTPUT_THROTTLE_MS = 60L
     }
 }

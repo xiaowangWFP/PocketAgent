@@ -40,13 +40,18 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.pocketagent.core.agent.ApprovalCategory
 import com.pocketagent.core.agent.ApprovalDecision
+import com.pocketagent.core.agent.DiffPreview
 import com.pocketagent.core.agent.PendingApproval
+import com.pocketagent.core.agent.RiskLevel
 import com.pocketagent.ui.theme.AppIcons
+import com.pocketagent.ui.theme.PocketAgentTheme
 import com.pocketagent.ui.theme.PocketTheme
+import kotlinx.coroutines.CompletableDeferred
 
 @Composable
 fun ApprovalCard(
@@ -445,6 +450,39 @@ fun ApprovalCard(
                 }
             }
         }
+        }
+    }
+}
+
+@Preview(name = "External Jump Card", showBackground = true, widthDp = 390)
+@Composable
+fun ExternalJumpApprovalCardPreview() {
+    PocketAgentTheme(darkTheme = false) {
+        Box(
+            modifier = Modifier
+                .background(PocketTheme.colors.bg)
+                .padding(12.dp)
+        ) {
+            ApprovalCard(
+                approval = PendingApproval(
+                    approvalId = "preview_jump_1",
+                    toolName = "open_external_url",
+                    title = "即将打开外部应用",
+                    summary = "AI 请求跳转到外部页面查看内容",
+                    previewItems = listOf(
+                        DiffPreview(
+                            id = "jump_1",
+                            actionLabel = "打开链接",
+                            source = "https://www.bilibili.com/video/BV1xx",
+                            target = "哔哩哔哩"
+                        )
+                    ),
+                    riskLevel = RiskLevel.CONFIRM_REQUIRED,
+                    deferred = CompletableDeferred(),
+                    category = ApprovalCategory.EXTERNAL_JUMP
+                ),
+                onDecision = {}
+            )
         }
     }
 }

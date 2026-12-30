@@ -539,4 +539,83 @@ class OpenAiCompatibleProviderTest {
         assertTrue(assistantMsg.contains("web_browser"))
         assertTrue(assistantMsg.contains("https://github.com"))
     }
+
+    @Test
+    fun inlineThinkTagSplitter_handlesSplitTagsNonTagsAndUnclosedTail() {
+        val splitter = InlineThinkTagSplitter()
+        val events = mutableListOf<LlmStreamEvent>()
+        listOf(
+            "前言 ",
+            "<th",
+            "ink>先想一下",
+            "a < b</th",
+            "ink>\n\n正文开始",
+            " <THOUGHT>第二段",
+            "</thought>\n结尾 1 < 2 <div",
+            ">hi</div>"
+        ).forEach { chunk ->
+            events += splitter.feed(chunk)
+        }
+        events += splitter.flush()
+
+        val reasoning = events.filterIsInstance<LlmStreamEvent.ReasoningDelta>().joinToString("") { it.text }
+        val text = events.filterIsInstance<LlmStreamEvent.TextDelta>().joinToString("") { it.text }
+        assertEquals("先想一下a < b第二段", reasoning)
+        assertEquals("前言 正文开始 结尾 1 < 2 <div>hi</div>", text)
+
+        val unclosed = InlineThinkTagSplitter()
+        val tailEvents = unclosed.feed("<think>未闭合思考") + unclosed.flush()
+        assertEquals(
+            "未闭合思考",
+            tailEvents.filterIsInstance<LlmStreamEvent.ReasoningDelta>().joinToString("") { it.text }
+        )
+        assertTrue(tailEvents.none { it is LlmStreamEvent.TextDelta })
+    }
+
+    @Test
+    fun streamChat_emitsToolCallStartedFirst_andSplitsInlineThinkTags() = runTest {
+        val sseBody = buildString {
+            appendLine("""data: {"choices":[{"delta":{"content":"<think>内联"}}]}""")
+            appendLine()
+            appendLine("""data: {"choices":[{"delta":{"content":"推理</think>\n\n准备调用"}}]}""")
+            appendLine()
+            appendLine("""data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"list_directory","arguments":"{}"}}]}}]}""")
+            appendLine()
+            appendLine("""data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}""")
+            appendLine()
+            appendLine("data: [DONE]")
+            appendLine()
+        }
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody(sseBody)
+        )
+        val profile = ModelProfile(
+            id = "t_think",
+            name = "ThinkTest",
+            type = ProviderType.OPENAI_COMPATIBLE,
+            baseUrl = server.url("/v1").toString().trimEnd('/'),
+            modelId = "test-model",
+            capabilities = ModelCapabilities(supportsToolCalling = true)
+        )
+        val provider = OpenAiCompatibleProvider(profile, apiKey = null, httpClient = OkHttpClient())
+        val events = provider.streamChat(
+            messages = listOf(AgentMessage(role = "user", content = "go")),
+            tools = listOf(ToolDefinition("list_directory", "list", kotlinx.serialization.json.buildJsonObject {}))
+        ).toList()
+
+        assertEquals(
+            "内联推理",
+            events.filterIsInstance<LlmStreamEvent.ReasoningDelta>().joinToString("") { it.text }
+        )
+        assertEquals(
+            "准备调用",
+            events.filterIsInstance<LlmStreamEvent.TextDelta>().joinToString("") { it.text }
+        )
+        val startedIdx = events.indexOfFirst { it is LlmStreamEvent.ToolCallStarted }
+        val completedIdx = events.indexOfFirst { it is LlmStreamEvent.ToolCallCompleted }
+        assertTrue(startedIdx in 0 until completedIdx)
+    }
 }

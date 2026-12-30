@@ -4,9 +4,9 @@
     android:height="108dp"
     android:viewportWidth="216"
     android:viewportHeight="216">
-    <!-- Android 13+ Material You monochrome themed icon -->
+    <!-- Android 13+ Material You monochrome themed icon (flat-squint pixel cat) -->
     <path
         android:fillColor="#000000"
         android:fillType="evenOdd"
-        android:pathData="M66,59H73V66H80V73H87V80H129V73H136V66H143V59H150V87H157V150H150V157H66V150H59V87H66ZM73,94H143V143H73ZM80,101H94V115H80ZM80,101H87V108H80ZM122,101H136V115H122ZM122,101H129V108H122ZM101,122H115V129H101Z" />
+        android:pathData="M66,59H73V66H80V73H87V80H129V73H136V66H143V59H150V87H157V150H150V157H66V150H59V87H66ZM73,94H143V143H73ZM80,108H94V115H80ZM122,108H136V115H122ZM101,122H115V129H101Z" />
 </vector>

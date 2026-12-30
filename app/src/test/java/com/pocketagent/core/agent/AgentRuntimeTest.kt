@@ -530,8 +530,20 @@ class AgentRuntimeTest {
         val foldedEvents = events.filterIsInstance<AgentEvent.StepNarrationFolded>()
         assertEquals(listOf("先查看第一步。", "再检查第二步。"), foldedEvents.map { it.narration })
 
+        // Verify ZERO intermediate narration spilled out as AssistantTextDelta before final answer
+        val firstFoldIdx = events.indexOfFirst { it is AgentEvent.StepNarrationFolded }
+        val secondFoldIdx = events.indexOfLast { it is AgentEvent.StepNarrationFolded }
+        val proseBeforeFold = events.subList(0, secondFoldIdx + 1)
+            .filterIsInstance<AgentEvent.AssistantTextDelta>()
+        assertTrue("Intermediate narration must not flash as prose before tool calls", proseBeforeFold.isEmpty())
+        assertTrue(firstFoldIdx in 0..secondFoldIdx)
+
         val completed = events.filterIsInstance<AgentEvent.RunCompleted>().single()
         assertEquals("这是最终结论。", completed.finalText)
+        assertEquals(
+            "这是最终结论。",
+            events.filterIsInstance<AgentEvent.AssistantTextDelta>().joinToString("") { it.text }
+        )
         assertEquals(2, completed.toolSteps.size)
         assertEquals("先查看第一步。", completed.toolSteps[0].narration)
         assertEquals("再检查第二步。", completed.toolSteps[1].narration)
@@ -542,6 +554,30 @@ class AgentRuntimeTest {
         assertEquals(2, assistantToolTurns.size)
         assertEquals("先查看第一步。", assistantToolTurns[0].content)
         assertEquals("再检查第二步。", assistantToolTurns[1].content)
+    }
+
+    @Test
+    fun stepProseGate_streamsLongOrStructuredFinalAnswerLive_andSuppressesOnToolCallStarted() = runTest {
+        // 1. Long / structured answer streams before Done
+        val gate = StepProseGate(deferUntilCommitted = true, commitCharThreshold = 160)
+        assertEquals(null, gate.onTextDelta("短句开头"))
+        val flushed = gate.onTextDelta("\n\n正文段落")
+        assertEquals("短句开头\n\n正文段落", flushed)
+        assertEquals("继续流式", gate.onTextDelta("继续流式"))
+        assertEquals(null, gate.flushFinalProseIfUncommitted())
+
+        // 2. Threshold-based live streaming
+        val longGate = StepProseGate(deferUntilCommitted = true, commitCharThreshold = 10)
+        assertEquals(null, longGate.onTextDelta("123456"))
+        assertEquals("12345678901", longGate.onTextDelta("78901"))
+        assertEquals("more", longGate.onTextDelta("more"))
+
+        // 3. ToolCallStarted suppresses further prose emission
+        val toolGate = StepProseGate(deferUntilCommitted = true, commitCharThreshold = 160)
+        assertEquals(null, toolGate.onTextDelta("准备调用工具"))
+        toolGate.onToolCallsStarted()
+        assertEquals(null, toolGate.onTextDelta("后续多余文本"))
+        assertEquals(null, toolGate.flushFinalProseIfUncommitted())
     }
 
     @Test

@@ -244,11 +244,9 @@ fun PocketCatLogo(
         px(16, 7, 1, 1, coral)
         // Dark visor screen
         px(7, 10, 10, 7, visor)
-        // 2x2 glowing coral eyes + 1x1 cream glints
-        px(8, 11, 2, 2, coral)
-        px(8, 11, 1, 1, cream)
-        px(14, 11, 2, 2, coral)
-        px(14, 11, 1, 1, cream)
+        // 2x1 warm coral flat-squint eyes (— —)
+        px(8, 12, 2, 1, coralSoft)
+        px(14, 12, 2, 1, coralSoft)
         // Pink blush + coral smile
         px(7, 14, 1, 1, blush)
         px(16, 14, 1, 1, blush)

@@ -32,6 +32,7 @@ import com.pocketagent.data.prefs.AppSettingsSnapshot
 import com.pocketagent.di.AppContainer
 import com.pocketagent.service.AgentForegroundService
 import com.pocketagent.service.OverlayChatEntry
+import com.pocketagent.service.OverlaySessionSummary
 import com.pocketagent.tools.browser.MiniBrowserEngine
 import com.pocketagent.tools.browser.MiniBrowserState
 import com.pocketagent.tools.phoneuse.AgentAccessibilityService
@@ -136,9 +137,17 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
     private val overlaySubmitHandler: (String) -> Unit = { prompt ->
         sendMessage(overrideText = prompt, fromOverlay = true)
     }
+    private val overlaySelectSessionHandler: (String) -> Unit = { sid ->
+        selectSession(sid)
+    }
+    private val overlayNewSessionHandler: () -> Unit = {
+        createNewSession()
+    }
 
     init {
         container.onOverlayPromptSubmit = overlaySubmitHandler
+        container.onOverlaySelectSession = overlaySelectSessionHandler
+        container.onOverlayNewSession = overlayNewSessionHandler
         viewModelScope.launch {
             container.modelRouter.seedDefaultsIfEmpty()
             val latest = container.database.chatDao().observeSessions()
@@ -166,10 +175,15 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
             ) { (sid, entries), sessionList ->
                 val title = sessionList.firstOrNull { it.id == sid }?.title
                     ?: entries.firstOrNull { it.role == "user" }?.content?.take(20)
-                title to entries
+                val summaries = sessionList.take(15).map { s ->
+                    OverlaySessionSummary(id = s.id, title = s.title.ifBlank { "未命名对话" })
+                }
+                Triple(Triple(sid, title, summaries), entries, Unit)
             }
                 .distinctUntilChanged()
-                .collect { (title, entries) ->
+                .collect { (meta, entries, _) ->
+                    val (sid, title, summaries) = meta
+                    container.floatingOverlayManager.syncSessions(sid, summaries)
                     container.floatingOverlayManager.syncConversationSnapshot(title, entries)
                 }
         }
@@ -727,10 +741,11 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                             )
                         }
                         is AgentEvent.StepNarrationFolded -> {
+                            val hadProse = textBuf.isNotEmpty()
                             textBuf.clear()
                             traceBuilder.appendNarration(event.narration)
-                            if (useOverlay) {
-                                container.floatingOverlayManager.updateOutput("")
+                            if (useOverlay && hadProse) {
+                                container.floatingOverlayManager.updateOutput("", immediate = true)
                             }
                             updateStreamingMessage(
                                 assistantMsgId,
@@ -781,7 +796,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                         is AgentEvent.RunCompleted -> {
                             val finalText = event.finalText.ifBlank { textBuf.toString() }
                             if (useOverlay) {
-                                container.floatingOverlayManager.updateOutput(finalText)
+                                container.floatingOverlayManager.updateOutput(finalText, immediate = true)
                                 overlayFinishStatus = "已完成"
                             }
                             val delta = event.conversationDelta
@@ -852,7 +867,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                                 "${textBuf}\n\n⚠️ ${event.message}"
                             }
                             if (useOverlay) {
-                                container.floatingOverlayManager.updateOutput(errContent)
+                                container.floatingOverlayManager.updateOutput(errContent, immediate = true)
                                 overlayFinishStatus = "运行异常"
                             }
                             val finalTrace = traceBuilder.finalizeInterrupted("执行中断")
@@ -1363,6 +1378,12 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
     override fun onCleared() {
         if (container.onOverlayPromptSubmit === overlaySubmitHandler) {
             container.onOverlayPromptSubmit = null
+        }
+        if (container.onOverlaySelectSession === overlaySelectSessionHandler) {
+            container.onOverlaySelectSession = null
+        }
+        if (container.onOverlayNewSession === overlayNewSessionHandler) {
+            container.onOverlayNewSession = null
         }
         super.onCleared()
     }

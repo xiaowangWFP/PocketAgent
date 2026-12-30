@@ -205,6 +205,12 @@ class AppContainer(context: Context) {
     var onOverlayPromptSubmit: ((String) -> Unit)? = null
 
     @Volatile
+    var onOverlaySelectSession: ((String) -> Unit)? = null
+
+    @Volatile
+    var onOverlayNewSession: (() -> Unit)? = null
+
+    @Volatile
     private var cachedPhoneUseBlockedPackages: Set<String> = emptySet()
 
     @Volatile
@@ -234,6 +240,12 @@ class AppContainer(context: Context) {
         },
         onSubmitPrompt = { prompt ->
             onOverlayPromptSubmit?.invoke(prompt)
+        },
+        onSelectSession = { sessionId ->
+            onOverlaySelectSession?.invoke(sessionId)
+        },
+        onCreateNewSession = {
+            onOverlayNewSession?.invoke()
         }
     )
 

@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -102,6 +103,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -119,6 +121,7 @@ import com.pocketagent.ui.common.MarkdownText
 import com.pocketagent.ui.common.ModelPickerDialog
 import com.pocketagent.ui.common.PocketCatLogo
 import com.pocketagent.ui.theme.AppIcons
+import com.pocketagent.ui.theme.PocketAgentTheme
 import com.pocketagent.ui.theme.PocketTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -388,11 +391,19 @@ fun ChatScreen(
         }
     }
 
-    LaunchedEffect(state.messages.size, state.messages.lastOrNull()?.content?.length, state.messages.lastOrNull()?.thinkingTrace?.size) {
+    LaunchedEffect(state.messages.size) {
         if (!autoFollowBottom) return@LaunchedEffect
         val totalItems = state.messages.size
         if (totalItems > 0) {
             runCatching { listState.animateScrollToItem(totalItems - 1) }
+        }
+    }
+
+    LaunchedEffect(state.messages.lastOrNull()?.content?.length, state.messages.lastOrNull()?.thinkingTrace?.size) {
+        if (!autoFollowBottom || !state.isRunning) return@LaunchedEffect
+        val totalItems = state.messages.size
+        if (totalItems > 0) {
+            runCatching { listState.scrollToItem(totalItems - 1, scrollOffset = Int.MAX_VALUE / 2) }
         }
     }
 
@@ -2401,6 +2412,121 @@ private fun TaskPlanCard(planJson: String) {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Preview(name = "Welcome Light", showBackground = true, widthDp = 390, heightDp = 760)
+@Preview(
+    name = "Welcome Dark",
+    showBackground = true,
+    widthDp = 390,
+    heightDp = 760,
+    uiMode = Configuration.UI_MODE_NIGHT_YES
+)
+@Composable
+fun ChatWelcomeAndComposerPreview() {
+    PocketAgentTheme {
+        Surface(color = PocketTheme.colors.bg) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 12.dp, vertical = 12.dp)
+            ) {
+                EmptyChatWelcome(modifier = Modifier.weight(1f))
+                ComposerCard(
+                    text = "",
+                    pendingImages = emptyList(),
+                    isRunning = false,
+                    isListeningVoice = false,
+                    activeProfile = ModelProfile(
+                        id = "preview",
+                        name = "DeepSeek-R1",
+                        type = ProviderType.OPENAI_COMPATIBLE,
+                        modelId = "deepseek-reasoner"
+                    ),
+                    reasoningEffort = null,
+                    contextLimitTokens = 64_000,
+                    usedContextTokens = 4_800,
+                    contextUsageFraction = 0.075f,
+                    contextUsagePct = 8,
+                    executionMode = ExecutionMode.CHAT_READ_ONLY,
+                    popover = ComposerPopover.NONE,
+                    onMeasureHeight = {},
+                    onTextChange = {},
+                    onRemovePendingImage = {},
+                    onAttach = {},
+                    onModelPillClick = {},
+                    onContextPillClick = {},
+                    onModePillClick = {},
+                    onMicClick = {},
+                    onSend = {},
+                    onStop = {}
+                )
+            }
+        }
+    }
+}
+
+@Preview(name = "Chat Light", showBackground = true, widthDp = 390, heightDp = 760)
+@Composable
+fun ChatConversationPreview() {
+    PocketAgentTheme(darkTheme = false) {
+        Surface(color = PocketTheme.colors.bg) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                UserBubble(text = "帮我整理一下今天的待办清单")
+                AssistantBlock(
+                    msg = ChatUiMessage(
+                        id = "preview_assistant_1",
+                        role = "assistant",
+                        content = "好的，今天可以按以下顺序推进：\n\n- **上午**：完成方案评审并确认接口字段\n- **下午**：整理周会纪要，跟进测试反馈\n- **傍晚**：备份重要文档并检查明天日程",
+                        isStreaming = false
+                    ),
+                    activeHint = null,
+                    isSpeaking = false,
+                    onRevertBatch = {},
+                    onOpenFile = {},
+                    onShareFile = {},
+                    onOpenBrowserUrl = {},
+                    onToggleSpeak = {},
+                    onRetry = {}
+                )
+                Spacer(modifier = Modifier.weight(1f))
+                ComposerCard(
+                    text = "继续补充下午会议提醒",
+                    pendingImages = emptyList(),
+                    isRunning = false,
+                    isListeningVoice = false,
+                    activeProfile = ModelProfile(
+                        id = "preview",
+                        name = "DeepSeek-R1",
+                        type = ProviderType.OPENAI_COMPATIBLE,
+                        modelId = "deepseek-reasoner"
+                    ),
+                    reasoningEffort = null,
+                    contextLimitTokens = 64_000,
+                    usedContextTokens = 12_800,
+                    contextUsageFraction = 0.2f,
+                    contextUsagePct = 20,
+                    executionMode = ExecutionMode.CHAT_READ_ONLY,
+                    popover = ComposerPopover.NONE,
+                    onMeasureHeight = {},
+                    onTextChange = {},
+                    onRemovePendingImage = {},
+                    onAttach = {},
+                    onModelPillClick = {},
+                    onContextPillClick = {},
+                    onModePillClick = {},
+                    onMicClick = {},
+                    onSend = {},
+                    onStop = {}
+                )
             }
         }
     }

@@ -2,6 +2,9 @@ package com.pocketagent.ui.common
 
 import android.content.Intent
 import android.net.Uri
+import android.os.Environment
+import android.webkit.MimeTypeMap
+import androidx.core.content.FileProvider
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -50,8 +53,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.pocketagent.core.media.ImageUrlSanitizer
+import com.pocketagent.core.media.InlineMediaType
+import com.pocketagent.core.media.MediaSourceClassifier
 import com.pocketagent.ui.theme.PocketTheme
 import kotlinx.coroutines.delay
+import java.io.File
+import java.net.URLDecoder
+import java.nio.charset.StandardCharsets
 
 sealed interface InlineSpan {
     data class Plain(val text: String) : InlineSpan
@@ -71,7 +80,37 @@ sealed interface MarkdownBlock {
         val headers: List<List<InlineSpan>>,
         val rows: List<List<List<InlineSpan>>>
     ) : MarkdownBlock
+    data class Image(val alt: String, val source: String) : MarkdownBlock
+    data class Audio(val alt: String, val source: String) : MarkdownBlock
+    data class Video(val alt: String, val source: String) : MarkdownBlock
+    data class LinkMediaCard(val title: String, val coverUrl: String, val targetUrl: String) : MarkdownBlock
     data class Paragraph(val spans: List<InlineSpan>) : MarkdownBlock
+}
+
+sealed interface MarkdownRenderGroup {
+    data class SingleBlock(val block: MarkdownBlock) : MarkdownRenderGroup
+    data class ImageGallery(val images: List<MarkdownBlock.Image>) : MarkdownRenderGroup
+}
+
+fun groupConsecutiveImageBlocks(blocks: List<MarkdownBlock>): List<MarkdownRenderGroup> {
+    if (blocks.isEmpty()) return emptyList()
+    val groups = mutableListOf<MarkdownRenderGroup>()
+    var i = 0
+    while (i < blocks.size) {
+        val current = blocks[i]
+        if (current is MarkdownBlock.Image) {
+            val batch = mutableListOf<MarkdownBlock.Image>()
+            while (i < blocks.size && blocks[i] is MarkdownBlock.Image) {
+                batch += blocks[i] as MarkdownBlock.Image
+                i++
+            }
+            groups += MarkdownRenderGroup.ImageGallery(batch)
+        } else {
+            groups += MarkdownRenderGroup.SingleBlock(current)
+            i++
+        }
+    }
+    return groups
 }
 
 /**
@@ -161,14 +200,14 @@ object MarkdownParser {
 
             val bulletMatch = bulletRegex.matchEntire(line)
             if (bulletMatch != null) {
-                blocks += MarkdownBlock.BulletItem("•", parseInline(bulletMatch.groupValues[1]))
+                emitListItemWithImages("•", bulletMatch.groupValues[1], blocks)
                 i++
                 continue
             }
 
             val orderedMatch = orderedRegex.matchEntire(line)
             if (orderedMatch != null) {
-                blocks += MarkdownBlock.BulletItem(orderedMatch.groupValues[1], parseInline(orderedMatch.groupValues[2]))
+                emitListItemWithImages(orderedMatch.groupValues[1], orderedMatch.groupValues[2], blocks)
                 i++
                 continue
             }
@@ -192,10 +231,376 @@ object MarkdownParser {
                 paraLines += next
                 i++
             }
-            blocks += MarkdownBlock.Paragraph(parseInline(paraLines.joinToString("\n")))
+            blocks += splitParagraphAndImages(paraLines.joinToString("\n"))
         }
 
         return blocks
+    }
+
+    private data class ParsedMarkdownImage(
+        val alt: String,
+        val source: String,
+        val endIndexExclusive: Int
+    )
+
+    private fun emitListItemWithImages(
+        marker: String,
+        body: String,
+        out: MutableList<MarkdownBlock>
+    ) {
+        val parts = splitParagraphAndImages(body)
+        if (parts.none {
+                it is MarkdownBlock.Image ||
+                    it is MarkdownBlock.Audio ||
+                    it is MarkdownBlock.Video ||
+                    it is MarkdownBlock.LinkMediaCard
+            }
+        ) {
+            out += MarkdownBlock.BulletItem(marker, parseInline(body))
+            return
+        }
+        parts.forEachIndexed { idx, block ->
+            if (idx == 0 && block is MarkdownBlock.Paragraph) {
+                out += MarkdownBlock.BulletItem(marker, block.spans)
+            } else {
+                out += block
+            }
+        }
+    }
+
+    private fun splitParagraphAndImages(paragraphText: String): List<MarkdownBlock> {
+        val blocks = mutableListOf<MarkdownBlock>()
+        var cursor = 0
+        var scan = 0
+
+        while (scan < paragraphText.length) {
+            if (paragraphText[scan] == '[' &&
+                scan + 2 < paragraphText.length &&
+                paragraphText[scan + 1] == '!' &&
+                paragraphText[scan + 2] == '['
+            ) {
+                val linked = tryParseLinkedImageAt(paragraphText, scan)
+                if (linked != null) {
+                    val before = paragraphText.substring(cursor, scan).trim()
+                    if (before.isNotEmpty()) {
+                        blocks += MarkdownBlock.Paragraph(parseInline(before))
+                    }
+                    blocks += MarkdownBlock.LinkMediaCard(
+                        title = linked.title,
+                        coverUrl = linked.coverUrl,
+                        targetUrl = linked.targetUrl
+                    )
+                    cursor = linked.endIndexExclusive
+                    scan = linked.endIndexExclusive
+                    continue
+                }
+            }
+            if (paragraphText[scan] == '[' && (scan == 0 || paragraphText[scan - 1] != '!')) {
+                val videoLink = tryParseVideoDetailLinkAt(paragraphText, scan)
+                if (videoLink != null) {
+                    val before = paragraphText.substring(cursor, scan).trim()
+                    if (before.isNotEmpty()) {
+                        blocks += MarkdownBlock.Paragraph(parseInline(before))
+                    }
+                    blocks += MarkdownBlock.LinkMediaCard(
+                        title = videoLink.title,
+                        coverUrl = "",
+                        targetUrl = videoLink.targetUrl
+                    )
+                    cursor = videoLink.endIndexExclusive
+                    scan = videoLink.endIndexExclusive
+                    continue
+                }
+            }
+            if (paragraphText[scan] == '!' && scan + 1 < paragraphText.length && paragraphText[scan + 1] == '[') {
+                val parsed = tryParseImageAt(paragraphText, scan)
+                if (parsed != null) {
+                    val before = paragraphText.substring(cursor, scan).trim()
+                    if (before.isNotEmpty()) {
+                        blocks += MarkdownBlock.Paragraph(parseInline(before))
+                    }
+                    blocks += when (MediaSourceClassifier.classify(parsed.source)) {
+                        InlineMediaType.AUDIO -> MarkdownBlock.Audio(parsed.alt, parsed.source)
+                        InlineMediaType.VIDEO -> MarkdownBlock.Video(parsed.alt, parsed.source)
+                        InlineMediaType.IMAGE -> MarkdownBlock.Image(parsed.alt, parsed.source)
+                    }
+                    cursor = parsed.endIndexExclusive
+                    scan = parsed.endIndexExclusive
+                    continue
+                }
+            }
+            scan++
+        }
+
+        val tail = paragraphText.substring(cursor).trim()
+        if (tail.isNotEmpty()) {
+            blocks += MarkdownBlock.Paragraph(parseInline(tail))
+        }
+        return blocks
+    }
+
+    private data class ParsedLinkedImage(
+        val title: String,
+        val coverUrl: String,
+        val targetUrl: String,
+        val endIndexExclusive: Int
+    )
+
+    /**
+     * Automatically upgrades plain `[title](videoDetailUrl)` Markdown links (Bilibili BV/av,
+     * YouTube watch/shorts/youtu.be, Douyin video, QQ Music MV, etc.) into rich preview cards.
+     * Platform homepages and search pages remain ordinary inline links.
+     */
+    private fun tryParseVideoDetailLinkAt(text: String, startIndex: Int): ParsedLinkedImage? {
+        if (startIndex >= text.length || text[startIndex] != '[') return null
+        if (startIndex > 0 && text[startIndex - 1] == '!') return null
+        val labelStart = startIndex + 1
+        var idx = labelStart
+        var labelEnd = -1
+        while (idx < text.length) {
+            val ch = text[idx]
+            if (ch == '\n' || ch == '\r') return null
+            if (ch == ']' && (idx == labelStart || text[idx - 1] != '\\')) {
+                labelEnd = idx
+                break
+            }
+            idx++
+        }
+        if (labelEnd <= labelStart || labelEnd + 1 >= text.length || text[labelEnd + 1] != '(') return null
+        val label = text.substring(labelStart, labelEnd).replace("\\]", "]").trim()
+        if (label.isEmpty()) return null
+
+        var pos = skipInlineSpaces(text, labelEnd + 2)
+        if (pos >= text.length) return null
+        val urlStart = pos
+        var depth = 0
+        var urlEnd = -1
+        var foundClose = -1
+        while (pos < text.length) {
+            val ch = text[pos]
+            if (ch == '\n' || ch == '\r') return null
+            when (ch) {
+                '(' -> depth++
+                ')' -> {
+                    if (depth == 0) {
+                        urlEnd = pos
+                        foundClose = pos
+                        break
+                    } else {
+                        depth--
+                    }
+                }
+                ' ', '\t' -> {
+                    if (depth == 0) {
+                        urlEnd = pos
+                        foundClose = skipOptionalTitleAndFindCloseParen(text, pos) ?: return null
+                        break
+                    }
+                }
+            }
+            pos++
+        }
+        if (urlEnd < 0 || foundClose < 0) return null
+        val targetUrl = text.substring(urlStart, urlEnd).trim()
+        if (!MediaSourceClassifier.isRichVideoDetailUrl(targetUrl)) return null
+        return ParsedLinkedImage(
+            title = label,
+            coverUrl = "",
+            targetUrl = targetUrl,
+            endIndexExclusive = foundClose + 1
+        )
+    }
+
+    /**
+     * Scans standard Markdown linked images `[![title](coverUrl)](targetUrl)` for rich link cards.
+     */
+    private fun tryParseLinkedImageAt(text: String, startIndex: Int): ParsedLinkedImage? {
+        if (!text.startsWith("[![", startIndex)) return null
+        val inner = tryParseImageAt(text, startIndex + 1) ?: return null
+        var pos = inner.endIndexExclusive
+        if (pos + 1 >= text.length || text[pos] != ']' || text[pos + 1] != '(') return null
+        pos += 2
+        pos = skipInlineSpaces(text, pos)
+        if (pos >= text.length) return null
+
+        val targetUrl: String
+        val closeParen: Int
+        if (text[pos] == '<') {
+            val closeAngle = text.indexOf('>', pos + 1)
+            if (closeAngle < 0) return null
+            val candidate = text.substring(pos + 1, closeAngle).trim()
+            if (candidate.contains('\n') || candidate.contains('\r')) return null
+            pos = skipInlineSpaces(text, closeAngle + 1)
+            closeParen = skipOptionalTitleAndFindCloseParen(text, pos) ?: return null
+            targetUrl = candidate
+        } else {
+            val urlStart = pos
+            var depth = 0
+            var urlEnd = -1
+            var foundClose = -1
+            while (pos < text.length) {
+                val ch = text[pos]
+                if (ch == '\n' || ch == '\r') return null
+                when (ch) {
+                    '(' -> depth++
+                    ')' -> {
+                        if (depth == 0) {
+                            urlEnd = pos
+                            foundClose = pos
+                            break
+                        } else {
+                            depth--
+                        }
+                    }
+                    ' ', '\t' -> {
+                        if (depth == 0) {
+                            urlEnd = pos
+                            foundClose = skipOptionalTitleAndFindCloseParen(text, pos) ?: return null
+                            break
+                        }
+                    }
+                }
+                pos++
+            }
+            if (urlEnd < 0 || foundClose < 0) return null
+            targetUrl = text.substring(urlStart, urlEnd).trim()
+            closeParen = foundClose
+        }
+
+        if (!ImageUrlSanitizer.isSafeHttpUrl(targetUrl)) return null
+        return ParsedLinkedImage(
+            title = inner.alt,
+            coverUrl = inner.source,
+            targetUrl = targetUrl,
+            endIndexExclusive = closeParen + 1
+        )
+    }
+
+    /**
+     * Scans a Markdown image `![alt](url "optional title")` with balanced parenthesis support
+     * (for URLs like Wikimedia `File_(adult).jpg`). Returns null for incomplete streaming syntax
+     * or unsafe schemes so partial/unsafe inputs remain harmless literal text.
+     */
+    private fun tryParseImageAt(text: String, startIndex: Int): ParsedMarkdownImage? {
+        if (!text.startsWith("![", startIndex)) return null
+        val altStart = startIndex + 2
+        var idx = altStart
+        var altEnd = -1
+        while (idx < text.length) {
+            val ch = text[idx]
+            if (ch == '\n' || ch == '\r') return null
+            if (ch == ']' && (idx == altStart || text[idx - 1] != '\\')) {
+                altEnd = idx
+                break
+            }
+            idx++
+        }
+        if (altEnd < 0 || altEnd + 1 >= text.length || text[altEnd + 1] != '(') return null
+
+        val rawAlt = text.substring(altStart, altEnd).replace("\\]", "]").trim()
+        var pos = altEnd + 2
+        while (pos < text.length && (text[pos] == ' ' || text[pos] == '\t')) pos++
+        if (pos >= text.length) return null
+
+        val rawSource: String
+        val closeParen: Int
+
+        if (text[pos] == '<') {
+            val closeAngle = text.indexOf('>', pos + 1)
+            if (closeAngle < 0) return null
+            val candidate = text.substring(pos + 1, closeAngle).trim()
+            if (candidate.contains('\n') || candidate.contains('\r')) return null
+            pos = closeAngle + 1
+            while (pos < text.length && (text[pos] == ' ' || text[pos] == '\t')) pos++
+            closeParen = skipOptionalTitleAndFindCloseParen(text, pos) ?: return null
+            rawSource = candidate
+        } else {
+            val urlStart = pos
+            val isLocalCandidate = text.startsWith("/", pos) ||
+                text.startsWith("file://", pos, ignoreCase = true) ||
+                text.startsWith("content://", pos, ignoreCase = true)
+            var depth = 0
+            var urlEnd = -1
+            var foundClose = -1
+            while (pos < text.length) {
+                val ch = text[pos]
+                if (ch == '\n' || ch == '\r') return null
+                when (ch) {
+                    '(' -> depth++
+                    ')' -> {
+                        if (depth == 0) {
+                            urlEnd = pos
+                            foundClose = pos
+                            break
+                        } else {
+                            depth--
+                        }
+                    }
+                    ' ', '\t' -> {
+                        if (depth == 0) {
+                            if (isLocalCandidate) {
+                                val titleClose = skipOptionalTitleAndFindCloseParen(text, pos)
+                                val nextNonSpace = skipInlineSpaces(text, pos)
+                                val looksLikeTitleOrEnd = titleClose != null &&
+                                    nextNonSpace < text.length &&
+                                    (text[nextNonSpace] == '"' || text[nextNonSpace] == '\'' || text[nextNonSpace] == ')')
+                                if (looksLikeTitleOrEnd) {
+                                    urlEnd = pos
+                                    foundClose = titleClose!!
+                                    break
+                                }
+                            } else {
+                                urlEnd = pos
+                                foundClose = skipOptionalTitleAndFindCloseParen(text, pos) ?: return null
+                                break
+                            }
+                        }
+                    }
+                }
+                pos++
+            }
+            if (urlEnd < 0 || foundClose < 0) return null
+            rawSource = text.substring(urlStart, urlEnd).trim()
+            closeParen = foundClose
+        }
+
+        if (rawSource.isEmpty()) return null
+        val safe = ImageUrlSanitizer.isSafeRemoteImageUrl(rawSource) ||
+            ImageUrlSanitizer.isSafeLocalImageSource(rawSource)
+        if (!safe) return null
+
+        return ParsedMarkdownImage(
+            alt = rawAlt,
+            source = rawSource,
+            endIndexExclusive = closeParen + 1
+        )
+    }
+
+    private fun skipInlineSpaces(text: String, startPos: Int): Int {
+        var pos = startPos
+        while (pos < text.length && (text[pos] == ' ' || text[pos] == '\t')) pos++
+        return pos
+    }
+
+    private fun skipOptionalTitleAndFindCloseParen(text: String, startPos: Int): Int? {
+        var pos = startPos
+        while (pos < text.length && (text[pos] == ' ' || text[pos] == '\t')) pos++
+        if (pos >= text.length) return null
+        if (text[pos] == ')') return pos
+        val quote = text[pos]
+        if (quote != '"' && quote != '\'') return null
+        pos++
+        while (pos < text.length) {
+            val ch = text[pos]
+            if (ch == '\n' || ch == '\r') return null
+            if (ch == quote && text[pos - 1] != '\\') {
+                pos++
+                while (pos < text.length && (text[pos] == ' ' || text[pos] == '\t')) pos++
+                return if (pos < text.length && text[pos] == ')') pos else null
+            }
+            pos++
+        }
+        return null
     }
 
     private fun isTableStart(lines: List<String>, index: Int): Boolean {
@@ -297,7 +702,7 @@ fun MarkdownText(
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val pocketColors = PocketTheme.colors
-    val blocks = remember(text) { MarkdownParser.parse(text) }
+    val groups = remember(text) { groupConsecutiveImageBlocks(MarkdownParser.parse(text)) }
     val codeBg = pocketColors.codeBg
     val codeFg = pocketColors.text
     val linkColor = pocketColors.accentStrong
@@ -308,12 +713,55 @@ fun MarkdownText(
         { url ->
             val trimmed = url.trim()
             val lower = trimmed.lowercase()
-            if (lower.startsWith("http://") || lower.startsWith("https://")) {
-                runCatching {
-                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(trimmed)).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            when {
+                lower.startsWith("http://") || lower.startsWith("https://") -> {
+                    runCatching {
+                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(trimmed)).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        context.startActivity(intent)
                     }
-                    context.startActivity(intent)
+                }
+                ImageUrlSanitizer.isSafeLocalImageSource(trimmed) -> {
+                    runCatching {
+                        val viewUri: Uri?
+                        val mimeType: String
+                        if (lower.startsWith("content://")) {
+                            viewUri = Uri.parse(trimmed)
+                            mimeType = context.contentResolver.getType(viewUri) ?: "*/*"
+                        } else {
+                            val extRoot = runCatching {
+                                Environment.getExternalStorageDirectory().absolutePath
+                            }.getOrDefault("/storage/emulated/0")
+                            val normPath = ImageUrlSanitizer.normalizeLocalFilePath(trimmed, extRoot)
+                            var file = normPath?.let(::File)
+                            if ((file == null || !file.exists()) && normPath?.contains('%') == true) {
+                                val decoded = runCatching {
+                                    URLDecoder.decode(normPath, StandardCharsets.UTF_8.name())
+                                }.getOrNull()
+                                if (!decoded.isNullOrBlank() && ImageUrlSanitizer.isSafeLocalImageSource(decoded)) {
+                                    file = File(decoded)
+                                }
+                            }
+                            if (file == null || !file.exists() || !file.isFile) return@runCatching
+                            viewUri = FileProvider.getUriForFile(
+                                context,
+                                "${context.packageName}.fileprovider",
+                                file
+                            )
+                            val ext = file.extension.lowercase()
+                            mimeType = if (ext.isNotEmpty()) {
+                                MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+                            } else "*/*"
+                        }
+                        if (viewUri != null) {
+                            val intent = Intent(Intent.ACTION_VIEW).apply {
+                                setDataAndType(viewUri, mimeType)
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            context.startActivity(intent)
+                        }
+                    }
                 }
             }
         }
@@ -324,7 +772,17 @@ fun MarkdownText(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-        for (block in blocks) {
+        for (group in groups) {
+            if (group is MarkdownRenderGroup.ImageGallery) {
+                DisableSelection {
+                    InlineImageGallery(
+                        images = group.images,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                continue
+            }
+            val block = (group as MarkdownRenderGroup.SingleBlock).block
             when (block) {
                 is MarkdownBlock.Heading -> {
                     val fontSize = when (block.level) {
@@ -490,6 +948,42 @@ fun MarkdownText(
                                 }
                             }
                         }
+                    }
+                }
+                is MarkdownBlock.Image -> {
+                    DisableSelection {
+                        InlineImageGallery(
+                            images = listOf(block),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+                is MarkdownBlock.Audio -> {
+                    DisableSelection {
+                        InlineAudioCard(
+                            alt = block.alt,
+                            source = block.source,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+                is MarkdownBlock.Video -> {
+                    DisableSelection {
+                        InlineVideoCard(
+                            alt = block.alt,
+                            source = block.source,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+                is MarkdownBlock.LinkMediaCard -> {
+                    DisableSelection {
+                        InlineLinkMediaCard(
+                            title = block.title,
+                            coverUrl = block.coverUrl,
+                            targetUrl = block.targetUrl,
+                            modifier = Modifier.fillMaxWidth()
+                        )
                     }
                 }
                 is MarkdownBlock.Paragraph -> {

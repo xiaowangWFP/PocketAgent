@@ -1,9 +1,12 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
     id("org.jetbrains.kotlin.plugin.serialization")
     id("com.google.devtools.ksp")
+    id("com.chaquo.python")
 }
 
 android {
@@ -74,6 +77,31 @@ android {
     }
 }
 
+chaquopy {
+    defaultConfig {
+        version = "3.12"
+        val localProps = Properties()
+        val localPropsFile = rootProject.file("local.properties")
+        if (localPropsFile.exists()) {
+            localPropsFile.reader(Charsets.UTF_8).use { localProps.load(it) }
+        }
+        val configuredBuildPython = project.findProperty("chaquopy.buildPython")?.toString()
+            ?.takeIf { it.isNotBlank() }
+            ?: localProps.getProperty("chaquopy.buildPython")?.takeIf { it.isNotBlank() }
+        if (!configuredBuildPython.isNullOrBlank()) {
+            buildPython(configuredBuildPython)
+        }
+        pip {
+            install("pillow")
+            install("numpy")
+            install("openpyxl")
+            install("beautifulsoup4")
+            install("requests")
+            install("pypdf")
+        }
+    }
+}
+
 dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2024.09.03")
     implementation(composeBom)
@@ -109,6 +137,9 @@ dependencies {
     val shizukuVersion = "13.1.5"
     implementation("dev.rikka.shizuku:api:$shizukuVersion")
     implementation("dev.rikka.shizuku:provider:$shizukuVersion")
+
+    // 16KB page-size aligned FFmpeg/FFprobe native library (arm64-v8a via ndk.abiFilters)
+    implementation("com.moizhassan.ffmpeg:ffmpeg-kit-16kb:6.1.1")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 

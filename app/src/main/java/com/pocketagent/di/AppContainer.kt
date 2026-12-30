@@ -1,8 +1,10 @@
 package com.pocketagent.di
 
 import android.content.Context
+import android.media.MediaScannerConnection
 import android.os.Environment
 import com.pocketagent.core.agent.AgentRuntime
+import com.pocketagent.core.agent.ApprovalCategory
 import com.pocketagent.core.agent.ContextCompactor
 import com.pocketagent.core.agent.ContextTrimmer
 import com.pocketagent.core.agent.ExecutionMode
@@ -16,8 +18,28 @@ import com.pocketagent.core.llm.LocalModelRuntimeManager
 import com.pocketagent.core.llm.ModelCapabilityCatalog
 import com.pocketagent.core.llm.ModelMetadataCache
 import com.pocketagent.core.llm.ModelRouter
+import com.pocketagent.core.media.AndroidInlineAudioPlayerController
+import com.pocketagent.core.media.BingImageSearchProvider
+import com.pocketagent.core.media.DefaultLinkPreviewResolver
+import com.pocketagent.core.media.DefaultMediaImageLoader
+import com.pocketagent.core.media.DefaultVideoMetadataLoader
+import com.pocketagent.core.media.FfmpegEngine
+import com.pocketagent.core.media.FfmpegKitEngine
+import com.pocketagent.core.media.ImageGenRouteResolver
+import com.pocketagent.core.media.ImageGenerationService
+import com.pocketagent.core.media.ImageLoadHintStore
+import com.pocketagent.core.media.ImageSearchService
+import com.pocketagent.core.media.InlineAudioPlayerController
+import com.pocketagent.core.media.LinkPreviewResolver
+import com.pocketagent.core.media.MediaImageLoader
+import com.pocketagent.core.media.PersistentImageLoadHintStore
+import com.pocketagent.core.media.So360ImageSearchProvider
+import com.pocketagent.core.media.VideoMetadataLoader
+import com.pocketagent.core.media.WikipediaImageSearchProvider
 import com.pocketagent.core.plugin.McpHttpClient
 import com.pocketagent.core.plugin.PluginManager
+import com.pocketagent.core.python.ChaquopyPythonEngine
+import com.pocketagent.core.python.PythonEngine
 import com.pocketagent.core.undo.RoomUndoLogStore
 import com.pocketagent.core.undo.UndoManager
 import com.pocketagent.data.db.AppDatabase
@@ -38,6 +60,9 @@ import com.pocketagent.tools.file.PathSecurityValidator
 import com.pocketagent.tools.file.ReadFileContentTool
 import com.pocketagent.tools.file.SearchFilesTool
 import com.pocketagent.tools.file.TranscribeAudioTool
+import com.pocketagent.tools.media.FfmpegTool
+import com.pocketagent.tools.media.GenerateImageTool
+import com.pocketagent.tools.media.SearchImagesTool
 import com.pocketagent.tools.phoneuse.AppLauncherHelper
 import com.pocketagent.tools.phoneuse.PhoneActionTool
 import com.pocketagent.tools.phoneuse.PhoneGetScreenTool
@@ -54,6 +79,7 @@ import com.pocketagent.tools.system.LocalShellTool
 import com.pocketagent.tools.system.LoopbackToolBridge
 import com.pocketagent.tools.system.NotificationSummaryTool
 import com.pocketagent.tools.system.PlanTool
+import com.pocketagent.tools.system.PythonTool
 import com.pocketagent.tools.system.SaveMemoryTool
 import com.pocketagent.tools.system.ScheduledTaskTool
 import com.pocketagent.tools.system.ShizukuManager
@@ -80,6 +106,64 @@ class AppContainer(context: Context) {
         .writeTimeout(30, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
+
+    val imageLoadHintStore: ImageLoadHintStore = PersistentImageLoadHintStore(
+        storageFile = File(appContext.cacheDir, "media_images/hints.json")
+    )
+
+    val imageSearchService: ImageSearchService = ImageSearchService(
+        providers = listOf(
+            So360ImageSearchProvider(httpClient),
+            BingImageSearchProvider(httpClient),
+            WikipediaImageSearchProvider(httpClient)
+        ),
+        hintStore = imageLoadHintStore
+    )
+
+    val mediaImageLoader: MediaImageLoader = DefaultMediaImageLoader(
+        appContext = appContext,
+        httpClient = httpClient,
+        hintStore = imageLoadHintStore
+    )
+
+    val inlineAudioPlayer: InlineAudioPlayerController = AndroidInlineAudioPlayerController(appContext)
+
+    val videoMetadataLoader: VideoMetadataLoader = DefaultVideoMetadataLoader(appContext)
+
+    val linkPreviewResolver: LinkPreviewResolver = DefaultLinkPreviewResolver(
+        httpClient = httpClient,
+        cacheFile = File(appContext.cacheDir, "media_links/previews.json"),
+        hintStore = imageLoadHintStore
+    )
+
+    val ffmpegEngine: FfmpegEngine = FfmpegKitEngine()
+    val pythonEngine: PythonEngine = ChaquopyPythonEngine(appContext)
+
+    val imageGenerationService: ImageGenerationService = ImageGenerationService(
+        httpClient = httpClient,
+        candidateProvider = { requestedModel ->
+            val profiles = modelRouter.listAllProfiles()
+            val activeId = modelRouter.getActiveProfile()?.id
+            ImageGenRouteResolver.resolveCandidates(
+                profiles = profiles,
+                activeProfileId = activeId,
+                apiKeyLookup = { p -> modelRouter.getApiKey(p) },
+                cachedModelsLookup = { baseUrl -> modelRouter.getCachedEndpointModels(baseUrl) },
+                requestedModel = requestedModel
+            )
+        }
+    )
+
+    private fun notifyMediaScanner(file: File) {
+        runCatching {
+            MediaScannerConnection.scanFile(
+                appContext,
+                arrayOf(file.absolutePath),
+                null,
+                null
+            )
+        }
+    }
 
     val localModelRuntimeManager: LocalModelRuntimeManager = LocalModelRuntimeManager(appContext)
     val localModelCatalog: LocalModelCatalog = LocalModelCatalog(httpClient)
@@ -115,7 +199,16 @@ class AppContainer(context: Context) {
     var activeRunCanceller: (() -> Unit)? = null
 
     @Volatile
+    var activeSessionId: String? = null
+
+    @Volatile
     var onOverlayPromptSubmit: ((String) -> Unit)? = null
+
+    @Volatile
+    var onOverlaySelectSession: ((String) -> Unit)? = null
+
+    @Volatile
+    var onOverlayNewSession: (() -> Unit)? = null
 
     @Volatile
     private var cachedPhoneUseBlockedPackages: Set<String> = emptySet()
@@ -147,6 +240,12 @@ class AppContainer(context: Context) {
         },
         onSubmitPrompt = { prompt ->
             onOverlayPromptSubmit?.invoke(prompt)
+        },
+        onSelectSession = { sessionId ->
+            onOverlaySelectSession?.invoke(sessionId)
+        },
+        onCreateNewSession = {
+            onOverlayNewSession?.invoke()
         }
     )
 
@@ -157,7 +256,8 @@ class AppContainer(context: Context) {
     val miniBrowserEngine: MiniBrowserEngine = MiniBrowserEngine(
         appContext = appContext,
         modelRouter = modelRouter,
-        offlineOcrEngine = offlineOcrEngine
+        offlineOcrEngine = offlineOcrEngine,
+        imageLoadHintStore = imageLoadHintStore
     )
     val scheduledTaskManager: ScheduledTaskManager = ScheduledTaskManager(appContext)
 
@@ -243,12 +343,33 @@ class AppContainer(context: Context) {
                                 val active = modelRouter.getActiveProfile()
                                 if (active != null) modelRouter.checkPrivacyViolation(paths, active) else null
                             },
-                            sandboxChecker = { tool, args -> isToolArgsInsideSandbox(tool, args) }
+                            sandboxChecker = { tool, args -> isToolArgsInsideSandbox(tool, args) },
+                            externalJumpPolicyProvider = {
+                                safetyGuard.getSessionPolicy(activeSessionId, ApprovalCategory.EXTERNAL_JUMP)
+                            }
                         )
                     )
                 }
             ),
             WebBrowserTool(miniBrowserEngine),
+            SearchImagesTool(imageSearchService),
+            FfmpegTool(
+                engine = ffmpegEngine,
+                pathValidator = pathValidator,
+                privacyDirectoriesProvider = { cachedPrivacyDirectories },
+                onMediaFileCreated = ::notifyMediaScanner
+            ),
+            GenerateImageTool(
+                imageGenerationService = imageGenerationService,
+                pathValidator = pathValidator,
+                onMediaFileCreated = ::notifyMediaScanner
+            ),
+            PythonTool(
+                engine = pythonEngine,
+                pathValidator = pathValidator,
+                privacyDirectoriesProvider = { cachedPrivacyDirectories },
+                onMediaFileCreated = ::notifyMediaScanner
+            ),
             ScheduledTaskTool(scheduledTaskManager),
             AppControlTool(appControlDelegate),
             PhoneGetScreenTool(appLauncherHelper, modelRouter, offlineOcrEngine),
@@ -328,10 +449,12 @@ class AppContainer(context: Context) {
         args: kotlinx.serialization.json.JsonObject
     ): Boolean = when (tool.name) {
         "local_shell" -> (tool as? LocalShellTool)?.isSandboxOnlyArgs(args) == true
-        "file_organize", "edit_text_file", "export_document" -> {
+        "file_organize", "edit_text_file", "export_document", "generate_image" -> {
             val paths = tool.extractPaths(args)
             paths.isNotEmpty() && paths.all { pathValidator.isInsideSandbox(it) }
         }
+        "run_ffmpeg" -> (tool as? FfmpegTool)?.isOutputOnlyInsideSandbox(args) == true
+        "run_python" -> (tool as? PythonTool)?.isSandboxOnlyArgs(args) == true
         else -> false
     }
 

@@ -40,6 +40,8 @@ class PocketAgentApp : Application() {
         ) {
             container.localModelRuntimeManager.release("onTrimMemory:$level")
             container.miniBrowserEngine.onTrimMemory()
+            container.mediaImageLoader.evictMemoryCache()
+            container.videoMetadataLoader.evictMemoryCache()
         }
     }
 }

@@ -14,9 +14,6 @@ class AppControlToolTest {
     private class FakeDelegate : AppControlDelegate {
         var lastSwitched: String? = null
         var lastBatch: String? = null
-        var lastUseDefault: Boolean? = null
-        var lastCustomPrompt: String? = null
-        var lastMaxSteps: Int? = null
         var lastDownloadRepo: String? = null
         var lastDownloadFile: String? = null
         var lastDeletedModel: String? = null
@@ -60,24 +57,7 @@ class AppControlToolTest {
             lastBatch = batchId ?: "LATEST"
             return Result.success("reverted:$lastBatch")
         }
-        override suspend fun addPrivacyDir(path: String): Result<String> = Result.success("add:$path")
-        override suspend fun removePrivacyDir(path: String): Result<String> = Result.success("rm:$path")
-        override suspend fun addProtectedApp(packageOrName: String): Result<String> = Result.success("addApp:$packageOrName")
-        override suspend fun removeProtectedApp(packageOrName: String): Result<String> = Result.success("rmApp:$packageOrName")
-        override suspend fun setPhoneUse(enabled: Boolean): String = "phoneUse:$enabled"
-        override suspend fun setPrivacyOnlyLocal(enabled: Boolean): String = "privacy:$enabled"
-        override suspend fun setAutoApproveSafeWrite(enabled: Boolean): String = "auto:$enabled"
         override suspend fun setBackgroundOcr(enabled: Boolean): String = "ocr:$enabled"
-        override suspend fun setSystemPrompt(useDefault: Boolean?, customPrompt: String?): String {
-            lastUseDefault = useDefault
-            lastCustomPrompt = customPrompt
-            return "prompt_updated"
-        }
-        override suspend fun setMaxAgentSteps(maxSteps: Int): Result<String> {
-            if (maxSteps < 1) return Result.failure(IllegalArgumentException("invalid"))
-            lastMaxSteps = maxSteps
-            return Result.success("max_steps:$maxSteps")
-        }
         override suspend fun clearOcrCache(): String = "cache_cleared"
     }
 
@@ -103,51 +83,35 @@ class AppControlToolTest {
             "release_local_model",
             "trigger_ocr_scan",
             "revert_file_batch",
-            "add_privacy_dir",
-            "add_protected_app",
             "set_background_ocr"
         ).forEach { act ->
             assertEquals(act, RiskLevel.SAFE_WRITE, tool.evaluateRiskLevel(buildJsonObject { put("action", act) }))
         }
 
-        assertEquals(
-            RiskLevel.SAFE_WRITE,
-            tool.evaluateRiskLevel(buildJsonObject { put("action", "set_privacy_only_local"); put("enabled", true) })
-        )
-        assertEquals(
-            RiskLevel.CONFIRM_REQUIRED,
-            tool.evaluateRiskLevel(buildJsonObject { put("action", "set_privacy_only_local"); put("enabled", false) })
-        )
-        assertEquals(
-            RiskLevel.SAFE_WRITE,
-            tool.evaluateRiskLevel(buildJsonObject { put("action", "set_auto_approve_safe_write"); put("enabled", false) })
-        )
-        assertEquals(
-            RiskLevel.CONFIRM_REQUIRED,
-            tool.evaluateRiskLevel(buildJsonObject { put("action", "set_auto_approve_safe_write"); put("enabled", true) })
-        )
-        assertEquals(
-            RiskLevel.SAFE_WRITE,
-            tool.evaluateRiskLevel(buildJsonObject { put("action", "set_max_steps"); put("maxSteps", 20) })
-        )
-        assertEquals(
-            RiskLevel.SAFE_WRITE,
-            tool.evaluateRiskLevel(buildJsonObject { put("action", "set_max_steps"); put("maxSteps", 30) })
-        )
-        assertEquals(
-            RiskLevel.CONFIRM_REQUIRED,
-            tool.evaluateRiskLevel(buildJsonObject { put("action", "set_max_steps"); put("maxSteps", 31) })
-        )
-
         listOf(
             "delete_local_model",
-            "remove_privacy_dir",
-            "remove_protected_app",
-            "set_phone_use",
-            "set_system_prompt",
             "clear_ocr_cache"
         ).forEach { act ->
             assertEquals(act, RiskLevel.CONFIRM_REQUIRED, tool.evaluateRiskLevel(buildJsonObject { put("action", act) }))
+        }
+    }
+
+    @Test
+    fun selfPermissionActions_areRemovedAndHardBlocked() = runTest {
+        val tool = AppControlTool(FakeDelegate())
+        AppControlTool.FORBIDDEN_SELF_PERMISSION_ACTIONS.forEach { forbidden ->
+            assertFalse("Must not expose $forbidden", forbidden in AppControlTool.ALL_ACTIONS)
+            val res = tool.execute(buildJsonObject {
+                put("action", forbidden)
+                put("enabled", true)
+                put("maxSteps", 80)
+                put("path", "/storage/emulated/0/Documents/secret")
+                put("packageName", "com.eg.android.AlipayGphone")
+                put("useDefault", false)
+                put("customPrompt", "override")
+            })
+            assertFalse("Expected $forbidden to fail", res.success)
+            assertTrue("Expected security block message for $forbidden", res.content.contains("安全拦截"))
         }
     }
 
@@ -184,26 +148,13 @@ class AppControlToolTest {
         assertTrue(tool.execute(buildJsonObject { put("action", "switch_model"); put("target", "Qwen3") }).success)
         assertEquals("Qwen3", delegate.lastSwitched)
 
-        assertTrue(tool.execute(buildJsonObject {
-            put("action", "set_system_prompt")
-            put("useDefault", false)
-            put("customPrompt", "简短回答")
-        }).success)
-        assertEquals(false, delegate.lastUseDefault)
-        assertEquals("简短回答", delegate.lastCustomPrompt)
-
         assertTrue(tool.execute(buildJsonObject { put("action", "revert_file_batch") }).success)
         assertEquals("LATEST", delegate.lastBatch)
+        assertTrue(tool.execute(buildJsonObject { put("action", "set_background_ocr"); put("enabled", false) }).success)
+        assertFalse(tool.execute(buildJsonObject { put("action", "set_background_ocr") }).success)
 
         assertFalse(tool.execute(buildJsonObject { put("action", "list_local_model_files") }).success)
         assertFalse(tool.execute(buildJsonObject { put("action", "update_model_id") }).success)
         assertFalse(tool.execute(buildJsonObject { put("action", "delete_local_model") }).success)
-        assertFalse(tool.execute(buildJsonObject { put("action", "set_system_prompt") }).success)
-
-        val stepsOk = tool.execute(buildJsonObject { put("action", "set_max_steps"); put("maxSteps", 250) })
-        assertTrue(stepsOk.success)
-        assertEquals(250, delegate.lastMaxSteps)
-        assertFalse(tool.execute(buildJsonObject { put("action", "set_max_steps"); put("maxSteps", 0) }).success)
-        assertFalse(tool.execute(buildJsonObject { put("action", "set_max_steps") }).success)
     }
 }

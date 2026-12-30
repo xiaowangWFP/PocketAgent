@@ -56,3 +56,12 @@
 -keep class moe.shizuku.** { *; }
 -keep class com.pocketagent.tools.system.ShizukuShellUserService { *; }
 -keep class com.pocketagent.tools.system.IShizukuShellService** { *; }
+
+# FFmpegKit 16KB (JNI callbacks)
+-keep class com.arthenica.ffmpegkit.** { *; }
+-keep class com.arthenica.smartexception.** { *; }
+-dontwarn com.arthenica.ffmpegkit.**
+
+# Chaquopy embedded Python runtime
+-keep class com.chaquo.python.** { *; }
+-dontwarn com.chaquo.python.**

@@ -1,5 +1,6 @@
 package com.pocketagent.tools.browser
 
+import com.pocketagent.core.media.ImageUrlSanitizer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -42,6 +43,13 @@ data class InteractiveWebElement(
     val inputType: String = ""
 )
 
+data class ExtractedMediaCard(
+    val title: String,
+    val url: String,
+    val coverUrl: String = "",
+    val duration: String = ""
+)
+
 data class ExtractedWebPage(
     val url: String,
     val title: String,
@@ -50,7 +58,8 @@ data class ExtractedWebPage(
     val viewportHeight: Int = 0,
     val results: List<SearchResultItem> = emptyList(),
     val elements: List<InteractiveWebElement> = emptyList(),
-    val text: String = ""
+    val text: String = "",
+    val mediaCards: List<ExtractedMediaCard> = emptyList()
 )
 
 /**
@@ -182,6 +191,23 @@ object WebContentExtractor {
             InteractiveWebElement(id, tag, label, href, inputType)
         } ?: emptyList()
 
+        val mediaCards = root["mediaCards"]?.jsonArray?.mapNotNull { elem ->
+            val obj = elem as? JsonObject ?: return@mapNotNull null
+            val mTitle = cleanWhitespace(obj["title"]?.jsonPrimitive?.contentOrNull.orEmpty()).take(100)
+            val mUrl = obj["url"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val mCover = obj["coverUrl"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val mDur = cleanWhitespace(obj["duration"]?.jsonPrimitive?.contentOrNull.orEmpty()).take(16)
+            if (!ImageUrlSanitizer.isSafeHttpUrl(mUrl)) return@mapNotNull null
+            val safeCover = mCover.takeIf { ImageUrlSanitizer.isSafeRemoteImageUrl(it) }.orEmpty()
+            if (mTitle.isEmpty() && safeCover.isEmpty()) return@mapNotNull null
+            ExtractedMediaCard(
+                title = mTitle.ifEmpty { "查看详情" },
+                url = mUrl,
+                coverUrl = safeCover,
+                duration = mDur
+            )
+        }?.distinctBy { it.url }?.take(10) ?: emptyList()
+
         val text = cleanMultilineText(root["text"]?.jsonPrimitive?.contentOrNull.orEmpty())
         return ExtractedWebPage(
             url = url,
@@ -191,7 +217,8 @@ object WebContentExtractor {
             viewportHeight = viewportHeight,
             results = results,
             elements = elements,
-            text = text
+            text = text,
+            mediaCards = mediaCards
         )
     }
 
@@ -225,6 +252,21 @@ object WebContentExtractor {
                 sb.append("${r.index}. ${r.title}\n")
                 if (r.url.isNotBlank()) sb.append("   URL: ${r.url}\n")
                 if (r.snippet.isNotBlank()) sb.append("   ${r.snippet}\n")
+            }
+        }
+
+        if (page.mediaCards.isNotEmpty() && safeOffset == 0) {
+            sb.appendLine()
+            sb.appendLine("富媒体/视频卡片（共 ${page.mediaCards.size} 条，推荐直接用 [![标题](封面URL)](直达链接) 输出预览卡）：")
+            for ((idx, card) in page.mediaCards.take(8).withIndex()) {
+                val durPart = if (card.duration.isNotBlank()) "（${card.duration}）" else ""
+                val safeAlt = ImageUrlSanitizer.sanitizeMarkdownAlt(card.title, maxLen = 48)
+                sb.append("${idx + 1}. $safeAlt$durPart\n")
+                if (card.coverUrl.isNotBlank()) {
+                    sb.append("   卡片：[![$safeAlt](${card.coverUrl})](${card.url})\n")
+                } else {
+                    sb.append("   直达：${card.url}\n")
+                }
             }
         }
 
@@ -364,6 +406,72 @@ object WebContentExtractor {
                     nextId++;
                 }
 
+                var mediaCards = [];
+                var seenMedia = {};
+                function absUrl(raw) {
+                    if (!raw) return '';
+                    var s = String(raw).trim();
+                    if (!s || /^data:/i.test(s) || /^javascript:/i.test(s)) return '';
+                    if (s.indexOf('//') === 0) s = 'https:' + s;
+                    try {
+                        var u = new URL(s, location.href);
+                        if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+                        return u.href;
+                    } catch (e) {
+                        return '';
+                    }
+                }
+                function pickCover(container) {
+                    if (!container || !container.querySelectorAll) return '';
+                    var imgs = container.querySelectorAll('img');
+                    for (var k = 0; k < imgs.length; k++) {
+                        var im = imgs[k];
+                        var rawSrc = im.currentSrc || im.getAttribute('src') || im.getAttribute('data-src') || im.getAttribute('data-original') || im.getAttribute('data-lazy-src') || '';
+                        var src = absUrl(rawSrc);
+                        if (!src) continue;
+                        var rect = im.getBoundingClientRect ? im.getBoundingClientRect() : { width: 0, height: 0 };
+                        var w = Math.max(im.naturalWidth || 0, rect.width || 0);
+                        var h = Math.max(im.naturalHeight || 0, rect.height || 0);
+                        if ((w > 0 && w < 48) || (h > 0 && h < 48)) continue;
+                        return src;
+                    }
+                    return '';
+                }
+                var durationRe = /\b\d{1,2}:\d{2}(?::\d{2})?\b/;
+                var videoPathRe = /(\/video\/BV[0-9A-Za-z]+|\/video\/av\d+|watch\?v=|\/mv\/|\/x\/cover\/)/i;
+                var anchors = document.querySelectorAll('a[href]');
+                for (var j = 0; j < anchors.length && mediaCards.length < 10; j++) {
+                    var a = anchors[j];
+                    var aHref = absUrl(a.getAttribute('href') || a.href || '');
+                    if (!aHref || seenMedia[aHref]) continue;
+                    var isVideoLink = videoPathRe.test(aHref);
+                    var cover = pickCover(a);
+                    var cardBox = a;
+                    if (!cover && isVideoLink && a.parentElement) {
+                        cover = pickCover(a.parentElement);
+                        if (cover) cardBox = a.parentElement;
+                    }
+                    if (!cover && !isVideoLink) continue;
+                    if (!isVideoLink && a.getBoundingClientRect) {
+                        var ar = a.getBoundingClientRect();
+                        if (ar.width < 90 && ar.height < 60) continue;
+                    }
+                    var titleEl = cardBox.querySelector ? cardBox.querySelector('h1, h2, h3, h4, .title, .bili-video-card__info--tit, [class*="title"]') : null;
+                    var imgEl = cardBox.querySelector ? cardBox.querySelector('img[alt]') : null;
+                    var rawTitle = clean((titleEl && titleEl.innerText) || (imgEl && imgEl.getAttribute('alt')) || a.getAttribute('title') || a.innerText || '');
+                    if (!rawTitle && !cover) continue;
+                    var rawText = clean(cardBox.innerText || a.innerText || '');
+                    var dm = durationRe.exec(rawText);
+                    var duration = dm ? dm[0] : '';
+                    seenMedia[aHref] = true;
+                    mediaCards.push({
+                        title: rawTitle.slice(0, 100),
+                        url: aHref,
+                        coverUrl: cover,
+                        duration: duration
+                    });
+                }
+
                 var root = document.querySelector('main, article, [role="main"]') || document.body;
                 var text = '';
                 if (root) {
@@ -380,6 +488,7 @@ object WebContentExtractor {
                     viewportHeight: Math.round(window.innerHeight || 0),
                     results: results,
                     elements: elements,
+                    mediaCards: mediaCards,
                     text: text.slice(0, 20000)
                 });
             } catch (e) {

@@ -53,6 +53,14 @@
         <intent>
             <action android:name="android.speech.RecognitionService" />
         </intent>
+        <intent>
+            <action android:name="android.speech.action.RECOGNIZE_SPEECH" />
+        </intent>
+        <package android:name="com.xiaomi.mibrain.speech" />
+        <package android:name="com.miui.voiceassist" />
+        <package android:name="com.google.android.googlequicksearchbox" />
+        <package android:name="com.google.android.tts" />
+        <package android:name="com.google.android.as" />
         <package android:name="moe.shizuku.privileged.api" />
     </queries>
 

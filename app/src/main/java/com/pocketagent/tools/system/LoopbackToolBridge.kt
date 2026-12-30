@@ -5,6 +5,7 @@ import com.pocketagent.core.agent.PrivacyGrantContextElement
 import com.pocketagent.core.agent.PrivacyScope
 import com.pocketagent.core.agent.PrivacyShield
 import com.pocketagent.core.agent.RiskLevel
+import com.pocketagent.core.agent.SessionApprovalPolicy
 import com.pocketagent.core.agent.TurnPrivacyGrant
 import com.pocketagent.tools.AgentTool
 import kotlinx.coroutines.CoroutineScope
@@ -55,7 +56,8 @@ class DefaultToolBridgeDispatcher(
     private val sandboxChecker: (AgentTool, JsonObject) -> Boolean = { _, _ -> false },
     private val maxCalls: Int = 60,
     private val perCallTimeoutMs: Long = 20_000L,
-    private val maxOutputChars: Int = 8_000
+    private val maxOutputChars: Int = 8_000,
+    private val externalJumpPolicyProvider: () -> SessionApprovalPolicy = { SessionApprovalPolicy.ASK }
 ) : ToolBridgeDispatcher {
 
     private val callCount = AtomicInteger(0)
@@ -97,6 +99,19 @@ class DefaultToolBridgeDispatcher(
             val extraPrivacyErr = privacyCheck(paths)
             if (extraPrivacyErr != null) {
                 return BridgeToolCallResult(403, extraPrivacyErr)
+            }
+        }
+
+        if (PrivacyShield.isExternalJumpAction(tool, args)) {
+            when (externalJumpPolicyProvider()) {
+                SessionApprovalPolicy.DENY_FOR_SESSION ->
+                    return BridgeToolCallResult(403, "用户已设置本对话禁止跳转外部应用")
+                SessionApprovalPolicy.ASK ->
+                    return BridgeToolCallResult(
+                        403,
+                        "外部应用跳转需先在对话中获得用户确认，禁止通过脚本静默跳转，请直接调用工具 $cleanName"
+                    )
+                SessionApprovalPolicy.ALLOW_FOR_SESSION -> Unit
             }
         }
 
@@ -162,7 +177,7 @@ class DefaultToolBridgeDispatcher(
     }
 
     companion object {
-        val BLOCKED_BRIDGE_TOOLS: Set<String> = setOf("local_shell", "app_control")
+        val BLOCKED_BRIDGE_TOOLS: Set<String> = setOf("local_shell", "run_python", "app_control")
         private val json = Json { ignoreUnknownKeys = true }
     }
 }

@@ -129,7 +129,8 @@ class AgentRuntime(
         historyMessages: List<AgentMessage>,
         userInput: String,
         userImageBase64List: List<String>? = null,
-        onToolProgress: ((String) -> Unit)? = null
+        onToolProgress: ((String) -> Unit)? = null,
+        sessionId: String? = null
     ): Flow<AgentEvent> = flow {
         val workingMessages = mutableListOf<AgentMessage>()
         if (systemPrompt.isNotBlank()) {
@@ -284,8 +285,10 @@ class AgentRuntime(
 
             var attempt = 0
             var strippedToolImages = false
+            var proseGate = StepProseGate(deferUntilCommitted = toolDefs.isNotEmpty())
             while (true) {
                 streamError = null
+                proseGate = StepProseGate(deferUntilCommitted = toolDefs.isNotEmpty())
                 provider.streamChat(trimmed, toolDefs, effectiveReasoningEffort).collect { event ->
                     when (event) {
                         is LlmStreamEvent.ReasoningDelta -> {
@@ -295,9 +298,15 @@ class AgentRuntime(
                         }
                         is LlmStreamEvent.TextDelta -> {
                             stepText.append(event.text)
-                            emit(AgentEvent.AssistantTextDelta(event.text))
+                            proseGate.onTextDelta(event.text)?.let { visible ->
+                                emit(AgentEvent.AssistantTextDelta(visible))
+                            }
+                        }
+                        is LlmStreamEvent.ToolCallStarted -> {
+                            proseGate.onToolCallsStarted()
                         }
                         is LlmStreamEvent.ToolCallCompleted -> {
+                            proseGate.onToolCallsStarted()
                             pendingCalls.addAll(event.calls)
                         }
                         is LlmStreamEvent.Usage -> {
@@ -380,6 +389,9 @@ class AgentRuntime(
             if (pendingCalls.isEmpty()) {
                 val content = stepText.toString()
                 if (content.isNotEmpty()) {
+                    proseGate.flushFinalProseIfUncommitted()?.let { tail ->
+                        emit(AgentEvent.AssistantTextDelta(tail))
+                    }
                     val assistantMsg = AgentMessage(role = "assistant", content = content)
                     workingMessages += assistantMsg
                     finalAssistantText.append(content)
@@ -419,6 +431,7 @@ class AgentRuntime(
             }
             val canRunParallel = parsedCalls.size > 1 && parsedCalls.all { (_, args, tool) ->
                 tool != null &&
+                    !PrivacyShield.isExternalJumpAction(tool, args) &&
                     runCatching { tool.evaluateRiskLevel(args) }.getOrNull() == RiskLevel.READ_ONLY &&
                     (mode != ExecutionMode.CHAT_READ_ONLY || PrivacyShield.isToolActionAllowedInChatReadOnly(tool, args))
             }
@@ -594,7 +607,8 @@ class AgentRuntime(
                                     autoApproveSafeWrite = autoApproveSafeWriteProvider(),
                                     mode = mode,
                                     grant = turnGrant,
-                                    isSandboxAction = sandboxChecker?.invoke(tool, parsedArgs) == true
+                                    isSandboxAction = sandboxChecker?.invoke(tool, parsedArgs) == true,
+                                    sessionKey = sessionId
                                 )
                             } else {
                                 safetyGuard.checkAndAwaitApproval(
@@ -778,7 +792,9 @@ class AgentRuntime(
                         is LlmStreamEvent.Error -> {
                             attemptError = event
                         }
-                        is LlmStreamEvent.ToolCallCompleted, LlmStreamEvent.Done -> Unit
+                        is LlmStreamEvent.ToolCallStarted,
+                        is LlmStreamEvent.ToolCallCompleted,
+                        LlmStreamEvent.Done -> Unit
                     }
                 }
                 val err = attemptError
@@ -892,5 +908,54 @@ class AgentRuntime(
     private fun truncateOutput(text: String, maxChars: Int): String {
         if (text.length <= maxChars) return text
         return text.take(maxChars) + "\n...[输出已截断，共 ${text.length} 字符，请缩小查询范围或分页读取]"
+    }
+}
+
+/**
+ * Pure-JVM gate that prevents short intermediate tool-calling narration from flashing in the
+ * main chat/overlay and then getting snapped back into the collapsed thinking timeline.
+ */
+internal class StepProseGate(
+    private val deferUntilCommitted: Boolean,
+    private val commitCharThreshold: Int = 160
+) {
+    private val buffered = StringBuilder()
+    private var hasCommittedToProse = false
+    private var toolCallsStarted = false
+
+    fun onTextDelta(delta: String): String? {
+        if (delta.isEmpty() || toolCallsStarted) return null
+        if (!deferUntilCommitted || hasCommittedToProse) return delta
+        buffered.append(delta)
+        if (shouldCommitBufferedAsFinalProse(buffered)) {
+            hasCommittedToProse = true
+            val flushed = buffered.toString()
+            buffered.clear()
+            return flushed
+        }
+        return null
+    }
+
+    fun onToolCallsStarted() {
+        toolCallsStarted = true
+        buffered.clear()
+    }
+
+    fun flushFinalProseIfUncommitted(): String? {
+        if (toolCallsStarted || hasCommittedToProse || buffered.isEmpty()) return null
+        hasCommittedToProse = true
+        val flushed = buffered.toString()
+        buffered.clear()
+        return flushed
+    }
+
+    private fun shouldCommitBufferedAsFinalProse(buf: CharSequence): Boolean {
+        if (buf.length >= commitCharThreshold) return true
+        val s = buf.toString()
+        return STRUCTURED_MARKERS.any { s.contains(it) }
+    }
+
+    companion object {
+        private val STRUCTURED_MARKERS = listOf("\n\n", "\n- ", "\n* ", "\n1. ", "![", "```", "\n#")
     }
 }

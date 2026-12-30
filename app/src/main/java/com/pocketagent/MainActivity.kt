@@ -43,6 +43,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -74,6 +75,10 @@ import com.pocketagent.data.worker.ScreenshotIndexWorker
 import com.pocketagent.ui.automations.AutomationsScreen
 import com.pocketagent.ui.chat.ChatScreen
 import com.pocketagent.ui.chat.ChatViewModel
+import com.pocketagent.ui.common.LocalInlineAudioPlayer
+import com.pocketagent.ui.common.LocalLinkPreviewResolver
+import com.pocketagent.ui.common.LocalMediaImageLoader
+import com.pocketagent.ui.common.LocalVideoMetadataLoader
 import com.pocketagent.ui.common.PocketCatLogo
 import com.pocketagent.ui.history.HistoryScreen
 import com.pocketagent.ui.plugins.PluginsScreen
@@ -122,7 +127,13 @@ class MainActivity : ComponentActivity() {
             }
 
             PocketAgentTheme(darkTheme = darkTheme) {
-                val colors = PocketTheme.colors
+                CompositionLocalProvider(
+                    LocalMediaImageLoader provides container.mediaImageLoader,
+                    LocalInlineAudioPlayer provides container.inlineAudioPlayer,
+                    LocalVideoMetadataLoader provides container.videoMetadataLoader,
+                    LocalLinkPreviewResolver provides container.linkPreviewResolver
+                ) {
+                    val colors = PocketTheme.colors
                 var currentRoute by rememberSaveable { mutableStateOf(AppRoute.CHAT) }
                 val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
                 val scope = rememberCoroutineScope()
@@ -241,6 +252,7 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
+                }
             }
         }
     }
@@ -258,8 +270,17 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
-        (application as PocketAgentApp).container.floatingOverlayManager.setAppInForeground(false)
+        val container = (application as PocketAgentApp).container
+        container.floatingOverlayManager.setAppInForeground(false)
+        container.inlineAudioPlayer.stop()
         super.onStop()
+    }
+
+    override fun onDestroy() {
+        if (isFinishing) {
+            (application as PocketAgentApp).container.inlineAudioPlayer.release()
+        }
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {

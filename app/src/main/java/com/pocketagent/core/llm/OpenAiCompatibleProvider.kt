@@ -69,10 +69,16 @@ class OpenAiCompatibleProvider(
         val useNativeTools = profile.capabilities.supportsToolCalling && tools.isNotEmpty()
         val toolBuffers = linkedMapOf<Int, ToolCallAccumulator>()
         val toolCallsEmitted = AtomicBoolean(false)
+        val toolCallStartedEmitted = AtomicBoolean(false)
         val finished = AtomicBoolean(false)
         val finishSettleScheduled = AtomicBoolean(false)
         val fallbackBuffer = StringBuilder()
+        var thinkSplitter = InlineThinkTagSplitter()
         val activeSource = java.util.concurrent.atomic.AtomicReference<EventSource?>(null)
+
+        fun emitEvents(events: List<LlmStreamEvent>) {
+            events.forEach { trySend(it) }
+        }
 
         fun flushToolCallsIfPending() {
             val calls = synchronized(bufferLock) {
@@ -96,6 +102,7 @@ class OpenAiCompatibleProvider(
         fun completeStream() {
             if (!finished.compareAndSet(false, true)) return
             activeSource.get()?.cancel()
+            emitEvents(synchronized(bufferLock) { thinkSplitter.flush() })
             if (profile.capabilities.supportsToolCalling) {
                 flushToolCallsIfPending()
             } else if (tools.isNotEmpty()) {
@@ -107,7 +114,9 @@ class OpenAiCompatibleProvider(
                 if (rawFallback.isNotEmpty()) {
                     val (cleanedText, calls) = PromptToolFallback.extractToolCalls(rawFallback)
                     if (cleanedText.isNotEmpty()) {
-                        trySend(LlmStreamEvent.TextDelta(cleanedText))
+                        val fallbackSplitter = InlineThinkTagSplitter()
+                        emitEvents(fallbackSplitter.feed(cleanedText))
+                        emitEvents(fallbackSplitter.flush())
                     }
                     if (calls.isNotEmpty()) {
                         trySend(LlmStreamEvent.ToolCallCompleted(calls))
@@ -130,6 +139,15 @@ class OpenAiCompatibleProvider(
         }
 
         fun launchStream(effort: String?, isRetry: Boolean) {
+            if (isRetry) {
+                synchronized(bufferLock) {
+                    thinkSplitter = InlineThinkTagSplitter()
+                    fallbackBuffer.clear()
+                    toolBuffers.clear()
+                }
+                toolCallsEmitted.set(false)
+                toolCallStartedEmitted.set(false)
+            }
             val requestBuilder: Request.Builder
             try {
                 val requestBodyJson = buildChatRequestBody(
@@ -214,12 +232,16 @@ class OpenAiCompatibleProvider(
                             if (!useNativeTools && tools.isNotEmpty()) {
                                 synchronized(bufferLock) { fallbackBuffer.append(content) }
                             } else {
-                                trySend(LlmStreamEvent.TextDelta(content))
+                                val parsedEvents = synchronized(bufferLock) { thinkSplitter.feed(content) }
+                                emitEvents(parsedEvents)
                             }
                         }
 
                         val toolCallsDelta = delta["tool_calls"] as? JsonArray
                         if (toolCallsDelta != null) {
+                            if (toolCallsDelta.isNotEmpty() && toolCallStartedEmitted.compareAndSet(false, true)) {
+                                trySend(LlmStreamEvent.ToolCallStarted)
+                            }
                             synchronized(bufferLock) {
                                 for (element in toolCallsDelta) {
                                     val tcObj = element as? JsonObject ?: continue
@@ -792,5 +814,119 @@ class OpenAiCompatibleProvider(
                 "unsupported", "extra_forbidden", "invalid"
             ).any { lower.contains(it) }
         }
+    }
+}
+
+/**
+ * Pure-JVM streaming splitter that routes inline `<think>...</think>` and `<thought>...</thought>`
+ * blocks embedded inside `delta.content` to [LlmStreamEvent.ReasoningDelta] across arbitrary chunk splits.
+ */
+internal class InlineThinkTagSplitter {
+    private val pending = StringBuilder()
+    private var insideThink = false
+    private var trimLeadingNewlines = false
+
+    fun feed(chunk: String): List<LlmStreamEvent> {
+        if (chunk.isEmpty()) return emptyList()
+        pending.append(chunk)
+        val out = mutableListOf<LlmStreamEvent>()
+        val proseBuf = StringBuilder()
+        val reasonBuf = StringBuilder()
+
+        fun flushBufs() {
+            if (proseBuf.isNotEmpty()) {
+                out += LlmStreamEvent.TextDelta(proseBuf.toString())
+                proseBuf.clear()
+            }
+            if (reasonBuf.isNotEmpty()) {
+                out += LlmStreamEvent.ReasoningDelta(reasonBuf.toString())
+                reasonBuf.clear()
+            }
+        }
+
+        fun appendOut(text: String) {
+            if (text.isEmpty()) return
+            if (insideThink) {
+                reasonBuf.append(text)
+            } else {
+                var slice = text
+                if (trimLeadingNewlines) {
+                    val firstNonNewline = slice.indexOfFirst { it != '\n' && it != '\r' }
+                    if (firstNonNewline < 0) return
+                    slice = slice.substring(firstNonNewline)
+                    trimLeadingNewlines = false
+                }
+                proseBuf.append(slice)
+            }
+        }
+
+        var idx = 0
+        while (idx < pending.length) {
+            val lt = pending.indexOf('<', startIndex = idx)
+            if (lt < 0) {
+                appendOut(pending.substring(idx))
+                idx = pending.length
+                break
+            }
+            if (lt > idx) {
+                appendOut(pending.substring(idx, lt))
+                idx = lt
+            }
+
+            val candidates = if (insideThink) CLOSE_TAGS else OPEN_TAGS
+            val remainingLen = pending.length - idx
+            val exact = candidates.firstOrNull { tag ->
+                remainingLen >= tag.length && pending.substring(idx, idx + tag.length).equals(tag, ignoreCase = true)
+            }
+            if (exact != null) {
+                flushBufs()
+                insideThink = !insideThink
+                if (!insideThink) {
+                    trimLeadingNewlines = true
+                }
+                idx += exact.length
+                continue
+            }
+
+            val partialMatch = candidates.any { tag ->
+                remainingLen < tag.length && tag.startsWith(pending.substring(idx), ignoreCase = true)
+            }
+            if (partialMatch) {
+                // Hold the partial tag prefix until more bytes arrive
+                break
+            }
+
+            // Not a matching think/thought tag: emit '<' and continue scanning safely
+            appendOut("<")
+            idx += 1
+        }
+
+        if (idx > 0) {
+            pending.delete(0, idx)
+        }
+        flushBufs()
+        return out
+    }
+
+    fun flush(): List<LlmStreamEvent> {
+        if (pending.isEmpty()) return emptyList()
+        val tail = pending.toString()
+        pending.clear()
+        return if (insideThink) {
+            listOf(LlmStreamEvent.ReasoningDelta(tail))
+        } else {
+            val cleaned = if (trimLeadingNewlines) {
+                trimLeadingNewlines = false
+                tail.trimStart('\r', '\n')
+            } else {
+                tail
+            }
+            if (cleaned.isEmpty()) emptyList() else listOf(LlmStreamEvent.TextDelta(cleaned))
+        }
+    }
+
+    companion object {
+        private val OPEN_TAGS = listOf("<think>", "<thought>")
+        private val CLOSE_TAGS = listOf("</think>", "</thought>")
     }
 }

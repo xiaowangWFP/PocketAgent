@@ -222,6 +222,15 @@ class AndroidIntentTool(
     override fun buildApprovalPreview(args: JsonObject): List<DiffPreview> {
         val action = args["action"]?.jsonPrimitive?.contentOrNull?.lowercase()?.trim().orEmpty()
         val detail = when (action) {
+            "launch_app" -> args["query"]?.jsonPrimitive?.contentOrNull
+                ?: args["packageName"]?.jsonPrimitive?.contentOrNull
+                ?: action
+            "open_file" -> args["path"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            "open_settings" -> {
+                val panel = args["panel"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: "main"
+                val pkg = args["packageName"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                listOfNotNull(panel, pkg).joinToString(" · ")
+            }
             "open_url" -> args["url"]?.jsonPrimitive?.contentOrNull.orEmpty()
             "share_content" -> {
                 val p = args["path"]?.jsonPrimitive?.contentOrNull
@@ -270,15 +279,17 @@ class AndroidIntentTool(
 
     override fun buildApprovalTitle(args: JsonObject, previews: List<DiffPreview>): String =
         when (args["action"]?.jsonPrimitive?.contentOrNull?.lowercase()?.trim()) {
-            "open_url" -> "确认打开外部链接"
-            "share_content" -> "确认分享内容"
-            "dial_phone" -> "确认拨打电话"
-            "compose_sms" -> "确认编辑短信"
-            "compose_email" -> "确认编辑邮件"
-            "navigate_map" -> "确认发起导航"
-            "set_alarm" -> "确认设置闹钟"
-            "set_timer" -> "确认设置倒计时"
-            "start_intent" -> "确认发送系统 Intent"
+            "launch_app" -> "即将跳转外部应用"
+            "open_file" -> "即将调用外部应用打开文件"
+            "open_url" -> "即将跳转外部链接"
+            "open_settings" -> "即将跳转系统设置"
+            "share_content" -> "即将调起系统分享"
+            "dial_phone" -> "即将跳转拨号/通话"
+            "compose_sms" -> "即将跳转短信"
+            "compose_email" -> "即将跳转邮件"
+            "navigate_map" -> "即将跳转地图导航"
+            "set_alarm", "set_timer" -> "即将跳转闹钟/计时器"
+            "start_intent" -> "即将跳转外部页面"
             else -> "确认执行应用/Intent 动作"
         }
 

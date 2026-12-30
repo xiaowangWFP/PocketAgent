@@ -3,6 +3,7 @@ package com.pocketagent.core.agent
 import com.pocketagent.tools.AgentTool
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
@@ -189,6 +190,8 @@ object PrivacyShield {
         "transcribe_audio",
         "calculate_data",
         "web_browser",
+        "search_images",
+        "run_ffmpeg",
         "android_intent",
         "content_provider",
         "device_control",
@@ -403,7 +406,9 @@ object PrivacyShield {
         val action = args["action"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
         return when (tool.name) {
             "list_directory", "search_files", "read_file_content", "ocr_image",
-            "transcribe_audio", "calculate_data", "read_notifications", "use_skill" -> true
+            "transcribe_audio", "calculate_data", "read_notifications", "use_skill",
+            "search_images" -> true
+            "run_ffmpeg" -> runCatching { tool.evaluateRiskLevel(args) == RiskLevel.READ_ONLY }.getOrDefault(false)
             "web_browser" -> action.isEmpty() || action in webReadOnlyActions
             "device_control" -> action == "get_status" || action == "get_location" || action == "clipboard_read"
             "android_intent" -> action == "list_apps" || action == "app_info"
@@ -419,8 +424,26 @@ object PrivacyShield {
         }
     }
 
+    private val externalJumpIntentActions = setOf(
+        "launch_app", "open_file", "open_url", "open_settings", "share_content",
+        "dial_phone", "compose_sms", "compose_email", "navigate_map", "start_intent"
+    )
+
+    private val externalJumpPhoneActions = setOf("launch_app", "home", "recents")
+
+    fun isExternalJumpAction(tool: AgentTool, args: JsonObject): Boolean {
+        val action = args["action"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
+        return when (tool.name) {
+            "android_intent" -> action in externalJumpIntentActions ||
+                (action in setOf("set_alarm", "set_timer") && args["skipUi"]?.jsonPrimitive?.booleanOrNull == false)
+            "phone_action" -> action in externalJumpPhoneActions
+            else -> false
+        }
+    }
+
     fun isUntrustedSourceTool(toolName: String): Boolean =
         toolName == "web_browser" ||
+            toolName == "search_images" ||
             toolName == "read_notifications" ||
             toolName.startsWith("mcp__") ||
             toolName.startsWith("ext__")
@@ -430,7 +453,10 @@ object PrivacyShield {
         val action = args["action"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
         return when {
             name == "file_organize" || name == "edit_text_file" ||
-                name == "local_shell" || name == "phone_action" -> true
+                name == "local_shell" || name == "run_python" || name == "phone_action" ||
+                name == "generate_image" -> true
+            name == "app_control" -> runCatching { tool.evaluateRiskLevel(args) != RiskLevel.READ_ONLY }.getOrDefault(true)
+            name == "run_ffmpeg" -> runCatching { tool.evaluateRiskLevel(args) != RiskLevel.READ_ONLY }.getOrDefault(true)
             name == "android_intent" && action in setOf(
                 "dial_phone", "compose_sms", "compose_email", "share_content", "open_url", "start_intent"
             ) -> true

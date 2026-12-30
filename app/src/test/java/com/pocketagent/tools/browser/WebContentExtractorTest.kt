@@ -99,4 +99,52 @@ class WebContentExtractorTest {
         )
         assertTrue(WebContentExtractor.isBrowserErrorPage(null, blankErrPage))
     }
+
+    @Test
+    fun parseAndFormatExtractedPage_extractsDeduplicatesAndFormatsMediaCards() {
+        val rawJson = """
+            {
+              "url": "https://m.bilibili.com/search?keyword=%E4%B8%8A%E6%B5%B7",
+              "title": "上海-哔哩哔哩",
+              "mediaCards": [
+                {
+                  "title": "上海citywalk [精华路线]\n",
+                  "url": "https://www.bilibili.com/video/BV1xx411c7mD/",
+                  "coverUrl": "https://i0.hdslb.com/bfs/archive/cover1.jpg",
+                  "duration": "02:34"
+                },
+                {
+                  "title": "重复链接应去重",
+                  "url": "https://www.bilibili.com/video/BV1xx411c7mD/",
+                  "coverUrl": "https://i0.hdslb.com/bfs/archive/cover2.jpg",
+                  "duration": "02:34"
+                },
+                {
+                  "title": "危险协议拦截",
+                  "url": "javascript:alert(1)",
+                  "coverUrl": "https://i0.hdslb.com/bfs/archive/cover3.jpg",
+                  "duration": "01:00"
+                },
+                {
+                  "title": "无封面视频",
+                  "url": "https://www.youtube.com/watch?v=abc123",
+                  "coverUrl": "",
+                  "duration": "10:15"
+                }
+              ],
+              "text": "搜索列表正文。"
+            }
+        """.trimIndent()
+
+        val page = WebContentExtractor.parseExtractedPage(rawJson)!!
+        assertEquals(2, page.mediaCards.size)
+        assertEquals("https://i0.hdslb.com/bfs/archive/cover1.jpg", page.mediaCards[0].coverUrl)
+        assertEquals("02:34", page.mediaCards[0].duration)
+
+        val formatted = WebContentExtractor.formatExtractedPage(page, startOffset = 0, maxChars = 1_500)
+        assertTrue(formatted.contains("富媒体/视频卡片"))
+        assertTrue(formatted.contains("[![上海citywalk 精华路线](https://i0.hdslb.com/bfs/archive/cover1.jpg)](https://www.bilibili.com/video/BV1xx411c7mD/)"))
+        assertTrue(formatted.contains("直达：https://www.youtube.com/watch?v=abc123"))
+        assertFalse(formatted.contains("javascript:"))
+    }
 }

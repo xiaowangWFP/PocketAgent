@@ -300,7 +300,15 @@ class ContentProviderTool(
             val suffix = if (redacted.redactedScopes.isNotEmpty()) {
                 "\n[隐私护盾已屏蔽：${redacted.redactedScopes.joinToString(" / ") { it.label }}。如需读取，请切换到 4 档无限制模式]"
             } else ""
-            ToolResult(true, redacted.text + suffix)
+            val lowerAlias = rawUri?.trim()?.lowercase().orEmpty()
+            val isMediaCollection = lowerAlias in setOf("media", "images", "screenshots", "videos", "audio") ||
+                target.uriString.contains("media/external/images") ||
+                target.uriString.contains("media/external/video") ||
+                target.uriString.contains("media/external/audio")
+            val mediaHint = if (rows.isNotEmpty() && isMediaCollection) {
+                "\n提示：若用户想看/听其中本机图片、音频或视频，请直接在回复中用 ![简短说明](文件路径) 内联展示，勿擅自调 open_file 跳转，也无需额外附本地下载链接。"
+            } else ""
+            ToolResult(true, redacted.text + suffix + mediaHint)
         }.getOrElse { err ->
             ToolResult(false, "查询 ContentProvider 失败（${target.uriString}）：${err.message}")
         }
@@ -382,7 +390,10 @@ class ContentProviderTool(
             if (rows.isEmpty()) {
                 ToolResult(true, "未在媒体库中找到符合条件的记录（type=$mediaType, hours=$hours）。")
             } else {
-                ToolResult(true, "共找到 ${rows.size} 条最新媒体/文件：\n${rows.joinToString("\n")}")
+                val hint = if (mediaType in setOf("images", "screenshots", "audio", "videos", "all")) {
+                    "\n提示：若用户想看/听其中本机图片、音频或视频，请直接在回复中用 ![简短说明](文件路径) 默认内联嵌入对话框，勿擅自调 open_file 跳转，也无需额外附本地下载链接。"
+                } else ""
+                ToolResult(true, "共找到 ${rows.size} 条最新媒体/文件：\n${rows.joinToString("\n")}$hint")
             }
         }.getOrElse { ToolResult(false, "查询 MediaStore 失败（请确认已授存储或媒体权限）：${it.message}") }
     }

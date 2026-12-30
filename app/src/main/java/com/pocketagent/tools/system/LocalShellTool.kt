@@ -7,6 +7,8 @@ import com.pocketagent.core.agent.PrivacyShield
 import com.pocketagent.core.agent.RiskLevel
 import com.pocketagent.core.agent.TurnPrivacyGrant
 import com.pocketagent.core.agent.currentPrivacyGrant
+import com.pocketagent.core.media.FfmpegCommandHelper
+import com.pocketagent.core.python.PythonCodeGuard
 import com.pocketagent.tools.AgentTool
 import com.pocketagent.tools.ToolResult
 import com.pocketagent.tools.file.PathSecurityValidator
@@ -100,6 +102,24 @@ class LocalShellTool(
             val command = args["command"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
             if (command.isEmpty()) return@withContext ToolResult(false, "缺少参数 command")
 
+            if (!LoopbackToolBridge.needsToolBridge(command) &&
+                FfmpegCommandHelper.looksLikeFfmpegShellCommand(command)
+            ) {
+                return@withContext ToolResult(
+                    false,
+                    "本机已内置原生 FFmpeg/FFprobe（16KB 对齐，无需 Shell 或联网下载）。请直接改用 run_ffmpeg 工具执行该命令。"
+                )
+            }
+
+            if (!LoopbackToolBridge.needsToolBridge(command) &&
+                PythonCodeGuard.looksLikePythonShellCommand(command)
+            ) {
+                return@withContext ToolResult(
+                    false,
+                    "本机已内置原生 Python 3.12 环境（预装 Pillow / numpy / openpyxl / beautifulsoup4 / requests / pypdf，无需 Shell 或联网安装）。请直接改用 run_python 工具执行 Python 代码。"
+                )
+            }
+
             val grant = currentPrivacyGrant()
             val rawWd = args["workingDir"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
             val effectiveWd = when {
@@ -184,6 +204,15 @@ class LocalShellTool(
             Regex("\\bam\\s+(force-stop|kill)\\b")
         )
 
+        private val SELF_PROTECTION_PATTERNS = listOf(
+            Regex("(?i)/data/(?:data|user/\\d+|user_de/\\d+)/com\\.pocketagent\\b"),
+            Regex("(?i)\\b(?:pocket_agent_settings|pocket_agent\\.db|pocket_agent_secure|shared_prefs)\\b"),
+            Regex("(?i)\\brun-as\\s+com\\.pocketagent\\b"),
+            Regex("(?i)\\b(?:pm|cmd\\s+package)\\s+(?:grant|revoke|clear|disable|disable-user|uninstall|hide)\\b[^\\n]*\\bcom\\.pocketagent\\b"),
+            Regex("(?i)\\b(?:appops|cmd\\s+appops)\\s+set\\b[^\\n]*\\bcom\\.pocketagent\\b"),
+            Regex("(?i)\\b(?:settings|cmd\\s+settings)\\s+(?:put|delete)\\b[^\\n]*enabled_accessibility_services\\b")
+        )
+
         private val HARD_BLOCKED_PATTERNS = listOf(
             Regex("(^|[\\s'\";|&])/(system|data/data|data/user|proc|sys|dev|apex|vendor|root|sbin)(/|\\b)"),
             Regex("shared_prefs|pocket_agent\\.db|\\.trash", RegexOption.IGNORE_CASE),
@@ -207,6 +236,11 @@ class LocalShellTool(
         ): String? {
             val trimmed = command.trim()
             if (trimmed.isEmpty()) return "命令不能为空"
+            for (pattern in SELF_PROTECTION_PATTERNS) {
+                if (pattern.containsMatchIn(trimmed) || pattern.containsMatchIn(workingDir)) {
+                    return "安全拦截：任何模式下均禁止通过 Shell 读写 PocketAgent 私有数据或修改自身应用/无障碍权限。"
+                }
+            }
             if (grant.mode == ExecutionMode.UNRESTRICTED) return null
 
             for (pattern in HARD_BLOCKED_PATTERNS) {

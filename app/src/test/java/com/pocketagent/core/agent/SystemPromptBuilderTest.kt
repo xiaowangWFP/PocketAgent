@@ -91,13 +91,33 @@ class SystemPromptBuilderTest {
         assertTrue(p1.contains("content_provider"))
         assertTrue(p1.contains("device_control"))
         assertTrue(p1.contains("pa-tool"))
+        assertTrue(p1.contains("search_images"))
+        assertTrue(p1.contains("![简短说明](本机绝对路径)"))
+        assertTrue(p1.contains("本机媒体默认内联"))
+        assertTrue(p1.contains("在线流媒体留存对话"))
+        assertTrue(p1.contains("积极图文并茂"))
+        assertTrue(p1.contains("libopenh264"))
+        assertTrue(p1.contains("run_ffmpeg"))
+        assertTrue(p1.contains("run_python"))
+        assertTrue(p1.indexOf("本机媒体默认内联") < p1.indexOf("调用 android_intent"))
+        assertTrue(p1.contains("generate_image"))
         assertFalse(p1.contains("system_action"))
         assertFalse(p1.contains("app_manager"))
         assertFalse(p1.contains("media_store"))
         assertFalse(p1.contains("system_calendar_alarm"))
         assertFalse(p1.contains("search_contacts"))
-        assertTrue(p1.contains("调整单轮最大思考步数"))
+        assertTrue(p1.contains("仅允许用户在「设置」页手动修改"))
+        assertTrue(p1.contains("严禁 AI 自行修改"))
         assertTrue(p1.contains("及时止损与汇报"))
+
+        val mode4 = builder.buildDefaultPrompt(
+            hasAllFilesAccess = true,
+            memories = sampleMemories,
+            now = t1,
+            executionMode = ExecutionMode.UNRESTRICTED
+        )
+        assertTrue(mode4.contains("安全设置/私有数据/界面仍严禁 AI 篡改"))
+        assertTrue(mode4.contains("跳转外部应用仍须遵循用户在本对话的确认选择"))
 
         val staticRulesIdx = p1.indexOf("核心规范")
         val dateIdx = p1.indexOf("当前日期：")

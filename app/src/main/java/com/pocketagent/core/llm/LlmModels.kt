@@ -80,6 +80,7 @@ data class AgentMessage(
 sealed interface LlmStreamEvent {
     data class TextDelta(val text: String) : LlmStreamEvent
     data class ReasoningDelta(val text: String) : LlmStreamEvent
+    data object ToolCallStarted : LlmStreamEvent
     data class ToolCallCompleted(val calls: List<ToolCallRequest>) : LlmStreamEvent
     data class Usage(
         val promptTokens: Int,

@@ -56,4 +56,46 @@ class OverlayConversationFormatterTest {
         assertEquals("当前对话", OverlayConversationFormatter.formatIdleStatus(null, true))
         assertEquals("点我展开对话…", OverlayConversationFormatter.formatIdleStatus("   ", false))
     }
+
+    @Test
+    fun formatTranscript_replacesMarkdownImagesWithCompactPlaceholders() {
+        val transcript = OverlayConversationFormatter.formatTranscript(
+            listOf(
+                OverlayChatEntry("user", "夜鹭长什么样？"),
+                OverlayChatEntry(
+                    "assistant",
+                    "这是夜鹭：\n![夜鹭成鸟](https://upload.wikimedia.org/Night_Heron_(adult).jpg)\n![](https://example.com/2.jpg)"
+                )
+            )
+        )
+        assertTrue(transcript.contains("[图片：夜鹭成鸟]"))
+        assertTrue(transcript.contains("[图片]"))
+        assertFalse(transcript.contains("https://upload.wikimedia.org"))
+        assertFalse(transcript.contains("https://example.com"))
+
+        val mediaTranscript = OverlayConversationFormatter.formatTranscript(
+            listOf(
+                OverlayChatEntry(
+                    "assistant",
+                    "![会议录音](/storage/emulated/0/a.mp3)\n![](https://cdn.example.com/clip.mp4?x=1)"
+                )
+            )
+        )
+        assertTrue(mediaTranscript.contains("[音频：会议录音]"))
+        assertTrue(mediaTranscript.contains("[视频]"))
+        assertFalse(mediaTranscript.contains("a.mp3"))
+        assertFalse(mediaTranscript.contains("clip.mp4"))
+
+        val linkedTranscript = OverlayConversationFormatter.formatTranscript(
+            listOf(
+                OverlayChatEntry(
+                    "assistant",
+                    "[![上海攻略](https://i0.hdslb.com/a.jpg)](https://www.bilibili.com/video/BV1xx/)\n[![笔记](https://ci.xiaohongshu.com/b.jpg)](https://www.xiaohongshu.com/explore/1)"
+                )
+            )
+        )
+        assertTrue(linkedTranscript.contains("[视频链接：上海攻略]"))
+        assertTrue(linkedTranscript.contains("[链接：笔记]"))
+        assertFalse(linkedTranscript.contains("hdslb.com"))
+    }
 }

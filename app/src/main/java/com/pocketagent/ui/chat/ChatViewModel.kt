@@ -183,6 +183,11 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
         _uiState.value = _uiState.value.copy(inputText = value)
     }
 
+    fun appendInputText(spoken: String) {
+        val merged = VoiceInputPolicy.mergeInputText(_uiState.value.inputText, spoken)
+        _uiState.value = _uiState.value.copy(inputText = merged)
+    }
+
     fun dismissBanner() {
         _uiState.value = _uiState.value.copy(statusBanner = null)
     }
@@ -399,6 +404,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun deleteSession(sessionId: String) {
+        container.safetyGuard.clearSessionPolicies(sessionId)
         viewModelScope.launch(Dispatchers.IO) {
             container.database.chatDao().deleteSessionWithMessages(sessionId)
             if (_uiState.value.currentSessionId == sessionId) {
@@ -671,6 +677,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                 }
             }
 
+            container.activeSessionId = activeSessionId
             container.agentRuntime.run(
                     provider = provider,
                     systemPrompt = systemPrompt,
@@ -685,7 +692,8 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                                 container.floatingOverlayManager.updateStatus(hint)
                             }
                         }
-                    }
+                    },
+                    sessionId = activeSessionId
                 ).collect { event ->
                     when (event) {
                         is AgentEvent.AssistantReasoningDelta -> {
@@ -971,6 +979,9 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                     container.floatingOverlayManager.hide()
                 }
                 container.activeRunCanceller = null
+                if (container.activeSessionId == sessionId) {
+                    container.activeSessionId = null
+                }
                 if (startedService) {
                     AgentForegroundService.finish(container.appContext)
                 }
@@ -1179,6 +1190,10 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
 
     private fun friendlyToolHint(toolName: String): String = when (toolName) {
         "web_browser" -> "正在用浏览器查资料…"
+        "search_images" -> "正在联网搜索图片…"
+        "run_ffmpeg" -> "正在处理音视频…"
+        "run_python" -> "正在运行内置 Python 脚本…"
+        "generate_image" -> "正在生成图片…"
         "android_intent" -> "正在调用系统与应用接口…"
         "content_provider" -> "正在查询系统数据…"
         "device_control" -> "正在调节手机系统…"

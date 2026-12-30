@@ -191,21 +191,19 @@ fun ChatScreen(
     }
 
     var voiceHint by remember { mutableStateOf<String?>(null) }
-    val appendVoiceText: (String) -> Unit = { spoken ->
-        val cur = state.inputText
-        val merged = if (cur.isBlank()) spoken else "$cur $spoken"
-        viewModel.onInputChange(merged)
-    }
 
     val speechActivityFallback = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { res ->
         if (res.resultCode == Activity.RESULT_OK) {
-            val spoken = res.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
-                ?.firstOrNull()
-                ?.trim()
+            val spoken = VoiceInputPolicy.extractBestTranscript(
+                primary = res.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+            )
             if (!spoken.isNullOrEmpty()) {
-                appendVoiceText(spoken)
+                viewModel.appendInputText(spoken)
+                voiceHint = null
+            } else {
+                voiceHint = "未识别到语音内容"
             }
         }
     }
@@ -214,7 +212,7 @@ fun ChatScreen(
         VoiceInputController(
             context = context,
             onResult = { spoken ->
-                appendVoiceText(spoken)
+                viewModel.appendInputText(spoken)
                 voiceHint = null
             },
             onError = { err -> voiceHint = err },
@@ -225,6 +223,7 @@ fun ChatScreen(
         )
     }
     val isListeningVoice by voiceController.isListening.collectAsStateWithLifecycle()
+    val partialVoiceText by voiceController.partialText.collectAsStateWithLifecycle()
 
     DisposableEffect(voiceController) {
         onDispose { voiceController.destroy() }
@@ -243,7 +242,7 @@ fun ChatScreen(
 
     LaunchedEffect(voiceHint) {
         if (voiceHint != null) {
-            delay(2_500L)
+            delay(4_000L)
             voiceHint = null
         }
     }
@@ -389,9 +388,9 @@ fun ChatScreen(
         }
     }
 
-    LaunchedEffect(state.messages.size, state.messages.lastOrNull()?.content?.length, state.messages.lastOrNull()?.thinkingTrace?.size, pendingApproval?.approvalId) {
+    LaunchedEffect(state.messages.size, state.messages.lastOrNull()?.content?.length, state.messages.lastOrNull()?.thinkingTrace?.size) {
         if (!autoFollowBottom) return@LaunchedEffect
-        val totalItems = state.messages.size + if (pendingApproval != null) 1 else 0
+        val totalItems = state.messages.size
         if (totalItems > 0) {
             runCatching { listState.animateScrollToItem(totalItems - 1) }
         }
@@ -556,15 +555,6 @@ fun ChatScreen(
                             )
                         }
                     }
-
-                    pendingApproval?.let { approval ->
-                        item(key = approval.approvalId) {
-                            ApprovalCard(
-                                approval = approval,
-                                onDecision = { viewModel.submitApproval(approval.approvalId, it) }
-                            )
-                        }
-                    }
                 }
 
                 // Sticky user prompt bar when a turn or expanded thinking process exceeds screen height
@@ -657,10 +647,30 @@ fun ChatScreen(
                 color = if (isListeningVoice) colors.dangerSoft else colors.surface2
             ) {
                 Text(
-                    text = if (isListeningVoice) "正在聆听…" else voiceHint.orEmpty(),
+                    text = if (isListeningVoice) {
+                        if (partialVoiceText.isNotBlank()) "正在聆听：$partialVoiceText"
+                        else "正在聆听…（再次点击麦克风结束）"
+                    } else {
+                        voiceHint.orEmpty()
+                    },
                     fontSize = 12.sp,
                     color = if (isListeningVoice) colors.danger else colors.text2,
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                )
+            }
+        }
+
+        // External-jump & general approval popup anchored directly above ComposerCard
+        AnimatedVisibility(
+            visible = pendingApproval != null,
+            enter = fadeIn() + slideInVertically(initialOffsetY = { it / 2 }),
+            exit = fadeOut() + slideOutVertically(targetOffsetY = { it / 2 })
+        ) {
+            pendingApproval?.let { approval ->
+                ApprovalCard(
+                    approval = approval,
+                    onDecision = { viewModel.submitApproval(approval.approvalId, it) },
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
                 )
             }
         }
@@ -732,6 +742,9 @@ fun ChatScreen(
                     }
                 },
                 onSend = {
+                    if (isListeningVoice) {
+                        voiceController.stopListening()
+                    }
                     activePopover = ComposerPopover.NONE
                     autoFollowBottom = true
                     viewModel.sendMessage()

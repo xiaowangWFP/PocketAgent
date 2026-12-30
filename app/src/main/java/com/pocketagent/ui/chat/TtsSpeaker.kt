@@ -114,6 +114,11 @@ class TtsSpeaker(private val appContext: Context) {
     companion object {
         fun stripMarkdownForSpeech(raw: String): String =
             raw.replace(Regex("```[\\s\\S]*?```"), "（代码块略）")
+                .replace(
+                    Regex("\\[!\\[([^]]*)]\\((?:<[^>]+>|[^()\\n]*(?:\\([^()\\n]*\\)[^()\\n]*)*)\\)]\\((?:<[^>]+>|[^()\\n]*(?:\\([^()\\n]*\\)[^()\\n]*)*)\\)"),
+                    "$1"
+                )
+                .replace(Regex("!\\[([^]]*)]\\((?:<[^>]+>|[^()\\n]*(?:\\([^()\\n]*\\)[^()\\n]*)*)\\)"), "")
                 .replace(Regex("`([^`]+)`"), "$1")
                 .replace(Regex("\\[([^]]+)]\\([^)]+\\)"), "$1")
                 .replace(Regex("^[#>\\-*+]+\\s*", RegexOption.MULTILINE), "")

@@ -12,20 +12,28 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -34,6 +42,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.pocketagent.core.agent.ApprovalCategory
 import com.pocketagent.core.agent.ApprovalDecision
 import com.pocketagent.core.agent.PendingApproval
 import com.pocketagent.ui.theme.AppIcons
@@ -54,13 +63,213 @@ fun ApprovalCard(
     val selectedIds = selectedState.filterValues { it }.keys
     val hasChecklist = approval.previewItems.isNotEmpty()
 
+    val isExternalJump = approval.category == ApprovalCategory.EXTERNAL_JUMP
+    var rememberMenuExpanded by remember(approval.approvalId) { mutableStateOf(false) }
+
     Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(15.dp),
+        shape = RoundedCornerShape(16.dp),
         color = colors.surface,
         border = BorderStroke(1.dp, colors.border),
-        shadowElevation = 0.dp
+        shadowElevation = 4.dp
     ) {
+        if (isExternalJump) {
+            val preview = approval.previewItems.firstOrNull()
+            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(colors.accentSoft)
+                            .padding(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Text(
+                            text = "跳转确认",
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.accentStrong
+                        )
+                    }
+                    Text(
+                        text = approval.title,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.text,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                if (preview != null) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(5.dp))
+                                .background(colors.surface2)
+                                .padding(horizontal = 5.dp, vertical = 1.5.dp)
+                        ) {
+                            Text(
+                                text = preview.actionLabel,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.text2
+                            )
+                        }
+                        Text(
+                            text = preview.source,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = colors.text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    if (!preview.target.isNullOrBlank()) {
+                        Text(
+                            text = "→ ${preview.target}",
+                            fontSize = 10.5.sp,
+                            color = colors.text3,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(top = 2.dp)
+                        )
+                    }
+                }
+                if (approval.summary.isNotBlank() && approval.summary != preview?.source) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = approval.summary,
+                        fontSize = 11.5.sp,
+                        lineHeight = 15.5.sp,
+                        color = colors.text2,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box {
+                        OutlinedButton(
+                            onClick = { rememberMenuExpanded = true },
+                            shape = RoundedCornerShape(9.dp),
+                            border = BorderStroke(1.dp, colors.border),
+                            contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                            modifier = Modifier.height(34.dp)
+                        ) {
+                            Text(
+                                text = "此对话不再询问？",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = colors.text2,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                            Spacer(modifier = Modifier.width(3.dp))
+                            Icon(
+                                imageVector = AppIcons.ChevronDown,
+                                contentDescription = null,
+                                tint = colors.text2,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = rememberMenuExpanded,
+                            onDismissRequest = { rememberMenuExpanded = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = "允许",
+                                        fontSize = 13.sp,
+                                        color = colors.accentStrong,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                },
+                                onClick = {
+                                    rememberMenuExpanded = false
+                                    onDecision(
+                                        ApprovalDecision.Approved(
+                                            selectedIds = null,
+                                            rememberForSession = true
+                                        )
+                                    )
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = "拒绝",
+                                        fontSize = 13.sp,
+                                        color = colors.danger,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                },
+                                onClick = {
+                                    rememberMenuExpanded = false
+                                    onDecision(
+                                        ApprovalDecision.Rejected(
+                                            reason = "用户已设置本对话拒绝跳转",
+                                            rememberForSession = true
+                                        )
+                                    )
+                                }
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.weight(1f))
+
+                    OutlinedButton(
+                        onClick = { onDecision(ApprovalDecision.Rejected("用户拒绝")) },
+                        shape = RoundedCornerShape(9.dp),
+                        border = BorderStroke(1.dp, colors.border),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                        modifier = Modifier.height(34.dp)
+                    ) {
+                        Text(
+                            text = "拒绝",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = colors.text2,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Button(
+                        onClick = { onDecision(ApprovalDecision.Approved(null)) },
+                        shape = RoundedCornerShape(9.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.accent,
+                            contentColor = Color.White
+                        ),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                        modifier = Modifier.height(34.dp)
+                    ) {
+                        Text(
+                            text = "允许",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+            }
+        } else {
         Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -105,7 +314,12 @@ fun ApprovalCard(
                 HorizontalDivider(thickness = 1.dp, color = colors.borderSoft)
                 Spacer(modifier = Modifier.height(6.dp))
 
-                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Column(
+                    modifier = Modifier
+                        .heightIn(max = 220.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
                     approval.previewItems.forEach { item ->
                         val checked = selectedState[item.id] ?: true
                         val isTrash = item.actionLabel.contains("回收") || item.actionLabel.contains("删除") || item.actionLabel.contains("DELETE")
@@ -230,6 +444,7 @@ fun ApprovalCard(
                     )
                 }
             }
+        }
         }
     }
 }

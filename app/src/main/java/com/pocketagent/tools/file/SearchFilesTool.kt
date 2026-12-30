@@ -3,6 +3,8 @@ package com.pocketagent.tools.file
 import android.content.Context
 import android.provider.MediaStore
 import com.pocketagent.core.agent.RiskLevel
+import com.pocketagent.core.media.InlineMediaType
+import com.pocketagent.core.media.MediaSourceClassifier
 import com.pocketagent.data.db.AppDatabase
 import com.pocketagent.data.db.FileIndexMetaEntity
 import com.pocketagent.tools.AgentTool
@@ -154,9 +156,18 @@ class SearchFilesTool(
             val fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
                 .withZone(ZoneId.systemDefault())
 
+            val hasInlineMedia = sorted.any { item ->
+                val ext = item.name.substringAfterLast('.', "").lowercase()
+                MediaSourceClassifier.classify(item.path) != InlineMediaType.IMAGE ||
+                    ext in setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "heic")
+            }
+
             val payload = buildJsonObject {
                 put("query", query)
                 put("matchCount", sorted.size)
+                if (hasInlineMedia) {
+                    put("inlineHint", "命中本机图片/音频/视频：若用户想看/听，请直接在回复中用 ![简短说明](path) 内联展示，勿擅自调 open_file 跳转，也无需额外附本地下载链接。")
+                }
                 put(
                     "matches",
                     buildJsonArray {

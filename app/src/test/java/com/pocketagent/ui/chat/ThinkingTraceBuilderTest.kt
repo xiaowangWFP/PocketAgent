@@ -181,6 +181,38 @@ class ThinkingTraceBuilderTest {
         assertEquals("已浏览", webDisplay.verb)
         assertEquals("example.com", webDisplay.subject)
 
+        val imgDisplay = formatToolRowDisplay(
+            ThinkingTraceItem.ToolCall("6b", "search_images", """{"query":"夜鹭"}"""),
+            isRunning = false
+        )
+        assertEquals("已搜图", imgDisplay.verb)
+        assertEquals("「夜鹭」", imgDisplay.subject)
+        assertEquals(
+            "搜索图片",
+            summarizeToolCategories(listOf(ThinkingTraceItem.ToolCall("6b", "search_images", "{}")))
+        )
+
+        val ffDisplay = formatToolRowDisplay(
+            ThinkingTraceItem.ToolCall("6c", "run_ffmpeg", """{"mode":"ffprobe","arguments":"-show_format a.mp4"}"""),
+            isRunning = false
+        )
+        assertEquals("已探测", ffDisplay.verb)
+        val genDisplay = formatToolRowDisplay(
+            ThinkingTraceItem.ToolCall("6d", "generate_image", """{"prompt":"水彩夜鹭"}"""),
+            isRunning = true
+        )
+        assertEquals("正在生图", genDisplay.verb)
+        assertEquals("「水彩夜鹭」", genDisplay.subject)
+        assertEquals(
+            "音视频处理、生成图片",
+            summarizeToolCategories(
+                listOf(
+                    ThinkingTraceItem.ToolCall("6c", "run_ffmpeg", "{}"),
+                    ThinkingTraceItem.ToolCall("6d", "generate_image", "{}")
+                )
+            )
+        )
+
         val badJsonDisplay = formatToolRowDisplay(
             ThinkingTraceItem.ToolCall("7", "local_shell", "not-json"),
             isRunning = false

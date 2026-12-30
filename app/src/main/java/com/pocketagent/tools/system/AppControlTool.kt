@@ -39,7 +39,6 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 
@@ -60,16 +59,7 @@ interface AppControlDelegate {
     fun releaseLocalModel(): String
     fun triggerOcrScan(): String
     suspend fun revertFileBatch(batchId: String?): Result<String>
-    suspend fun addPrivacyDir(path: String): Result<String>
-    suspend fun removePrivacyDir(path: String): Result<String>
-    suspend fun addProtectedApp(packageOrName: String): Result<String>
-    suspend fun removeProtectedApp(packageOrName: String): Result<String>
-    suspend fun setPhoneUse(enabled: Boolean): String
-    suspend fun setPrivacyOnlyLocal(enabled: Boolean): String
-    suspend fun setAutoApproveSafeWrite(enabled: Boolean): String
     suspend fun setBackgroundOcr(enabled: Boolean): String
-    suspend fun setSystemPrompt(useDefault: Boolean?, customPrompt: String?): String
-    suspend fun setMaxAgentSteps(maxSteps: Int): Result<String>
     suspend fun clearOcrCache(): String
 }
 
@@ -87,17 +77,6 @@ class AndroidAppControlDelegate(
     private val appLauncherHelper: AppLauncherHelper,
     private val pluginManager: PluginManager? = null
 ) : AppControlDelegate {
-
-    private val appAliases = mapOf(
-        "微信" to "com.tencent.mm",
-        "wechat" to "com.tencent.mm",
-        "支付宝" to "com.eg.android.AlipayGphone",
-        "alipay" to "com.eg.android.AlipayGphone",
-        "淘宝" to "com.taobao.taobao",
-        "抖音" to "com.ss.android.ugc.aweme",
-        "美团" to "com.sankuai.meituan",
-        "qq" to "com.tencent.mobileqq"
-    )
 
     override suspend fun getStatusJson(): String {
         localModelManager.syncActiveSystemDownloads()
@@ -471,55 +450,6 @@ class AndroidAppControlDelegate(
         }
     }
 
-    override suspend fun addPrivacyDir(path: String): Result<String> {
-        val cleaned = path.trim()
-        if (cleaned.isEmpty()) return Result.failure(IllegalArgumentException("缺少参数 path"))
-        val expanded = pathValidator.expandShortcut(cleaned)
-        settingsPrefs.addPrivacyDirectory(expanded)
-        return Result.success("已将隐私目录加入保护列表：$expanded")
-    }
-
-    override suspend fun removePrivacyDir(path: String): Result<String> {
-        val cleaned = path.trim()
-        if (cleaned.isEmpty()) return Result.failure(IllegalArgumentException("缺少参数 path"))
-        val existing = settingsPrefs.snapshot().privacyDirectories
-        val matched = existing.firstOrNull { it == cleaned }
-            ?: existing.firstOrNull { it.equals(pathValidator.expandShortcut(cleaned), ignoreCase = true) }
-            ?: existing.firstOrNull { it.contains(cleaned, ignoreCase = true) }
-            ?: return Result.failure(IllegalArgumentException("隐私目录列表中未找到：$cleaned"))
-        settingsPrefs.removePrivacyDirectory(matched)
-        return Result.success("已移除隐私目录保护：$matched")
-    }
-
-    override suspend fun addProtectedApp(packageOrName: String): Result<String> {
-        val pkg = resolvePackage(packageOrName)
-            ?: return Result.failure(IllegalArgumentException("缺少参数 packageName"))
-        settingsPrefs.addPhoneUseBlockedPackage(pkg)
-        return Result.success("已将应用加入 Phone Use 敏感保护名单：$pkg")
-    }
-
-    override suspend fun removeProtectedApp(packageOrName: String): Result<String> {
-        val pkg = resolvePackage(packageOrName)
-            ?: return Result.failure(IllegalArgumentException("缺少参数 packageName"))
-        settingsPrefs.removePhoneUseBlockedPackage(pkg)
-        return Result.success("已从 Phone Use 保护名单移除：$pkg")
-    }
-
-    override suspend fun setPhoneUse(enabled: Boolean): String {
-        settingsPrefs.setPhoneUseEnabled(enabled)
-        return if (enabled) "已开启 Phone Use 跨 App 操控（下一轮对话生效）。" else "已关闭 Phone Use 跨 App 操控（下一轮起 0 额外工具 Token）。"
-    }
-
-    override suspend fun setPrivacyOnlyLocal(enabled: Boolean): String {
-        settingsPrefs.setPrivacyDirsOnlyLocal(enabled)
-        return if (enabled) "已开启「隐私目录禁止上传云端 API」。" else "已关闭「隐私目录禁止上传云端 API」。"
-    }
-
-    override suspend fun setAutoApproveSafeWrite(enabled: Boolean): String {
-        settingsPrefs.setAutoApproveSafeWrite(enabled)
-        return if (enabled) "已开启自动放行 SAFE_WRITE 轻量写操作。" else "已关闭自动放行 SAFE_WRITE（恢复弹卡片确认）。"
-    }
-
     override suspend fun setBackgroundOcr(enabled: Boolean): String {
         settingsPrefs.setBackgroundOcrIndexEnabled(enabled)
         if (enabled) {
@@ -528,28 +458,6 @@ class AndroidAppControlDelegate(
             ScreenshotIndexWorker.cancelPeriodic(context)
         }
         return if (enabled) "已开启后台定时截图离线 OCR 索引（每 6 小时）。" else "已关闭后台定时截图离线 OCR 索引。"
-    }
-
-    override suspend fun setSystemPrompt(useDefault: Boolean?, customPrompt: String?): String {
-        val snap = settingsPrefs.snapshot()
-        val newUseDefault = useDefault ?: snap.useDefaultSystemPrompt
-        val newCustom = customPrompt ?: snap.customSystemPrompt
-        settingsPrefs.updateSystemPromptConfig(newUseDefault, newCustom)
-        return when {
-            !newUseDefault && newCustom.isBlank() -> "已关闭内置默认词并清空自定义内容（下一轮 0 system Token）。"
-            !newUseDefault -> "已关闭内置默认词，仅使用自定义系统提示词（${newCustom.trim().length} 字符）。"
-            newCustom.isBlank() -> "已恢复使用内置默认系统提示词。"
-            else -> "已启用内置默认词并更新自定义附加指令（${newCustom.trim().length} 字符）。"
-        }
-    }
-
-    override suspend fun setMaxAgentSteps(maxSteps: Int): Result<String> {
-        if (maxSteps < 1) {
-            return Result.failure(IllegalArgumentException("maxSteps 必须是 ≥ 1 的正整数"))
-        }
-        settingsPrefs.setMaxAgentSteps(maxSteps)
-        val note = if (maxSteps > 100) "（提醒：步数较高，请留意单轮 Token 消耗）" else ""
-        return Result.success("已将单轮最大思考步数设为 $maxSteps 步（下一轮提问生效）$note。")
     }
 
     override suspend fun clearOcrCache(): String {
@@ -576,17 +484,6 @@ class AndroidAppControlDelegate(
             ?: profiles.firstOrNull {
                 it.name.contains(cleaned, ignoreCase = true) || it.modelId.contains(cleaned, ignoreCase = true)
             }
-
-    private fun resolvePackage(raw: String): String? {
-        val cleaned = raw.trim()
-        if (cleaned.isEmpty()) return null
-        if (cleaned.contains('.')) return cleaned
-        appAliases[cleaned.lowercase()]?.let { return it }
-        return appLauncherHelper.listInstalledApps(100)
-            .firstOrNull { (label, _) ->
-                label.equals(cleaned, ignoreCase = true) || label.contains(cleaned, ignoreCase = true)
-            }?.second ?: cleaned
-    }
 }
 
 /**
@@ -599,7 +496,7 @@ class AppControlTool(
 ) : AgentTool {
 
     override val name = "app_control"
-    override val description = "用于所有 PocketAgent 自身查看与操作（1 步直达，绝不暴露 API Key，严禁走 phone_action 模拟点击自家界面）：get_status(查状态/模型/下载进度/权限/最大步数/OCR计数/可撤销批次)、search_local_models(按 litert-lm 标签搜端侧模型)、list_local_model_files(查仓库 .litertlm 文件)、download_local_model(交给系统下载服务后台下载)、cancel_local_download、delete_local_model、list_remote_models(拉在线 /models)、switch_model、update_model_id、test_model_connection、release_local_model、trigger_ocr_scan、revert_file_batch、add_privacy_dir/remove_privacy_dir、add_protected_app/remove_protected_app、set_phone_use、set_privacy_only_local、set_auto_approve_safe_write、set_background_ocr、set_system_prompt、set_max_steps(调整单轮最大思考步数，≥1)、clear_ocr_cache。"
+    override val description = "用于 PocketAgent 自身的运维查看与模型/缓存管理（1 步直达，绝不暴露 API Key，严禁通过 phone_action 操作自家界面）：get_status(只读查状态/模型/下载进度/权限/最大步数/OCR计数/可撤销批次)、search_local_models(按 litert-lm 标签搜端侧模型)、list_local_model_files(查仓库 .litertlm 文件)、download_local_model(交给系统下载服务后台下载)、cancel_local_download、delete_local_model、list_remote_models(拉在线 /models)、switch_model、update_model_id、test_model_connection、release_local_model、trigger_ocr_scan、revert_file_batch、set_background_ocr、clear_ocr_cache。注意：安全策略、权限档位、隐私目录、保护名单、Phone Use 开关、最大思考步数与系统提示词仅允许用户在「设置」页手动修改，AI 任何模式下均无权更改。"
     override val riskLevel = RiskLevel.READ_ONLY
 
     override val parametersSchema: JsonObject = buildJsonObject {
@@ -649,29 +546,9 @@ class AppControlTool(
                     put("type", "string")
                     put("description", "revert_file_batch 批次 ID（可选，留空自动撤销最新未还原批次）")
                 })
-                put("path", buildJsonObject {
-                    put("type", "string")
-                    put("description", "add_privacy_dir / remove_privacy_dir 的目录路径")
-                })
-                put("packageName", buildJsonObject {
-                    put("type", "string")
-                    put("description", "add_protected_app / remove_protected_app 的应用名或包名")
-                })
                 put("enabled", buildJsonObject {
                     put("type", "boolean")
-                    put("description", "开关类动作的目标布尔值")
-                })
-                put("useDefault", buildJsonObject {
-                    put("type", "boolean")
-                    put("description", "set_system_prompt：是否启用内置默认系统提示词（可选）")
-                })
-                put("customPrompt", buildJsonObject {
-                    put("type", "string")
-                    put("description", "set_system_prompt：自定义系统提示词正文（传空串可清空，可选）")
-                })
-                put("maxSteps", buildJsonObject {
-                    put("type", "integer")
-                    put("description", "set_max_steps：单轮最大思考步数（正整数 ≥ 1，不设硬上限；日常建议 10，跨 App 建议 20~30）")
+                    put("description", "set_background_ocr 目标布尔值")
                 })
             }
         )
@@ -680,7 +557,6 @@ class AppControlTool(
 
     override fun evaluateRiskLevel(args: JsonObject): RiskLevel {
         val action = args["action"]?.jsonPrimitive?.contentOrNull?.lowercase()?.trim()
-        val enabled = args["enabled"]?.jsonPrimitive?.booleanOrNull
         return when (action) {
             "get_status",
             "search_local_models",
@@ -695,22 +571,9 @@ class AppControlTool(
             "release_local_model",
             "trigger_ocr_scan",
             "revert_file_batch",
-            "add_privacy_dir",
-            "add_protected_app",
             "set_background_ocr" -> RiskLevel.SAFE_WRITE
 
-            "set_privacy_only_local" -> if (enabled == false) RiskLevel.CONFIRM_REQUIRED else RiskLevel.SAFE_WRITE
-            "set_auto_approve_safe_write" -> if (enabled == true) RiskLevel.CONFIRM_REQUIRED else RiskLevel.SAFE_WRITE
-            "set_max_steps" -> {
-                val maxSteps = args["maxSteps"]?.jsonPrimitive?.intOrNull
-                if (maxSteps != null && maxSteps > 30) RiskLevel.CONFIRM_REQUIRED else RiskLevel.SAFE_WRITE
-            }
-
             "delete_local_model",
-            "remove_privacy_dir",
-            "remove_protected_app",
-            "set_phone_use",
-            "set_system_prompt",
             "clear_ocr_cache" -> RiskLevel.CONFIRM_REQUIRED
 
             else -> RiskLevel.READ_ONLY
@@ -737,16 +600,7 @@ class AppControlTool(
             "delete_local_model" -> "删除本地模型：${args["target"]?.jsonPrimitive?.contentOrNull.orEmpty()}"
             "cancel_local_download" -> "取消当前端侧模型系统下载任务"
             "revert_file_batch" -> "批次：${args["batchId"]?.jsonPrimitive?.contentOrNull ?: "最新未还原批次"}"
-            "add_privacy_dir", "remove_privacy_dir" -> args["path"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            "add_protected_app", "remove_protected_app" -> args["packageName"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            "set_phone_use", "set_privacy_only_local", "set_auto_approve_safe_write", "set_background_ocr" ->
-                "设置为：${args["enabled"]?.jsonPrimitive?.booleanOrNull}"
-            "set_system_prompt" -> {
-                val useDef = args["useDefault"]?.jsonPrimitive?.booleanOrNull
-                val cp = args["customPrompt"]?.jsonPrimitive?.contentOrNull
-                "默认词=${useDef ?: "保持不变"} · 自定义=${cp?.take(60) ?: "保持不变"}"
-            }
-            "set_max_steps" -> "最大思考步数：${args["maxSteps"]?.jsonPrimitive?.intOrNull ?: "未指定"} 步"
+            "set_background_ocr" -> "设置为：${args["enabled"]?.jsonPrimitive?.booleanOrNull}"
             else -> action
         }
         return listOf(
@@ -766,11 +620,6 @@ class AppControlTool(
             "cancel_local_download" -> "确认取消模型下载"
             "update_model_id" -> "确认修改 Model ID"
             "test_model_connection" -> "确认测试模型连通性"
-            "set_system_prompt" -> "确认修改系统提示词"
-            "set_max_steps" -> "确认调整单轮最大思考步数"
-            "set_phone_use" -> "确认切换 Phone Use 开关"
-            "set_privacy_only_local" -> "确认更改隐私目录限制"
-            "set_auto_approve_safe_write" -> "确认更改自动放行策略"
             "clear_ocr_cache" -> "确认清空本地索引缓存"
             else -> "确认调整 PocketAgent 设置"
         }
@@ -778,6 +627,12 @@ class AppControlTool(
     override suspend fun execute(args: JsonObject, approvedSelection: Set<String>?): ToolResult {
         val action = args["action"]?.jsonPrimitive?.contentOrNull?.lowercase()?.trim()
             ?: return ToolResult(false, "缺少参数 action")
+        if (action in FORBIDDEN_SELF_PERMISSION_ACTIONS) {
+            return ToolResult(
+                false,
+                "安全拦截：安全策略、权限档位、隐私目录、保护名单、Phone Use 开关、最大思考步数与系统提示词仅允许用户在「设置」页手动修改，AI 任何模式下均严禁自行更改（动作：$action）。请直接向用户说明情况。"
+            )
+        }
 
         return when (action) {
             "get_status" -> ToolResult(true, delegate.getStatusJson())
@@ -844,73 +699,10 @@ class AppControlTool(
                 onSuccess = { ToolResult(true, it) },
                 onFailure = { ToolResult(false, it.message ?: "撤销失败") }
             )
-            "add_privacy_dir" -> {
-                val path = args["path"]?.jsonPrimitive?.contentOrNull
-                    ?: return ToolResult(false, "缺少参数 path")
-                delegate.addPrivacyDir(path).fold(
-                    onSuccess = { ToolResult(true, it) },
-                    onFailure = { ToolResult(false, it.message ?: "添加失败") }
-                )
-            }
-            "remove_privacy_dir" -> {
-                val path = args["path"]?.jsonPrimitive?.contentOrNull
-                    ?: return ToolResult(false, "缺少参数 path")
-                delegate.removePrivacyDir(path).fold(
-                    onSuccess = { ToolResult(true, it) },
-                    onFailure = { ToolResult(false, it.message ?: "移除失败") }
-                )
-            }
-            "add_protected_app" -> {
-                val pkg = args["packageName"]?.jsonPrimitive?.contentOrNull
-                    ?: return ToolResult(false, "缺少参数 packageName")
-                delegate.addProtectedApp(pkg).fold(
-                    onSuccess = { ToolResult(true, it) },
-                    onFailure = { ToolResult(false, it.message ?: "添加失败") }
-                )
-            }
-            "remove_protected_app" -> {
-                val pkg = args["packageName"]?.jsonPrimitive?.contentOrNull
-                    ?: return ToolResult(false, "缺少参数 packageName")
-                delegate.removeProtectedApp(pkg).fold(
-                    onSuccess = { ToolResult(true, it) },
-                    onFailure = { ToolResult(false, it.message ?: "移除失败") }
-                )
-            }
-            "set_phone_use" -> {
-                val enabled = args["enabled"]?.jsonPrimitive?.booleanOrNull
-                    ?: return ToolResult(false, "缺少布尔参数 enabled")
-                ToolResult(true, delegate.setPhoneUse(enabled))
-            }
-            "set_privacy_only_local" -> {
-                val enabled = args["enabled"]?.jsonPrimitive?.booleanOrNull
-                    ?: return ToolResult(false, "缺少布尔参数 enabled")
-                ToolResult(true, delegate.setPrivacyOnlyLocal(enabled))
-            }
-            "set_auto_approve_safe_write" -> {
-                val enabled = args["enabled"]?.jsonPrimitive?.booleanOrNull
-                    ?: return ToolResult(false, "缺少布尔参数 enabled")
-                ToolResult(true, delegate.setAutoApproveSafeWrite(enabled))
-            }
             "set_background_ocr" -> {
                 val enabled = args["enabled"]?.jsonPrimitive?.booleanOrNull
                     ?: return ToolResult(false, "缺少布尔参数 enabled")
                 ToolResult(true, delegate.setBackgroundOcr(enabled))
-            }
-            "set_system_prompt" -> {
-                val useDefault = args["useDefault"]?.jsonPrimitive?.booleanOrNull
-                val customPrompt = args["customPrompt"]?.jsonPrimitive?.contentOrNull
-                if (useDefault == null && customPrompt == null) {
-                    return ToolResult(false, "请至少提供 useDefault 或 customPrompt 参数之一")
-                }
-                ToolResult(true, delegate.setSystemPrompt(useDefault, customPrompt))
-            }
-            "set_max_steps" -> {
-                val maxSteps = args["maxSteps"]?.jsonPrimitive?.intOrNull
-                    ?: return ToolResult(false, "缺少整数参数 maxSteps")
-                delegate.setMaxAgentSteps(maxSteps).fold(
-                    onSuccess = { ToolResult(true, it) },
-                    onFailure = { ToolResult(false, it.message ?: "调整最大步数失败") }
-                )
             }
             "clear_ocr_cache" -> ToolResult(true, delegate.clearOcrCache())
             else -> ToolResult(false, "不支持的 app_control action：$action")
@@ -918,6 +710,18 @@ class AppControlTool(
     }
 
     companion object {
+        val FORBIDDEN_SELF_PERMISSION_ACTIONS: Set<String> = setOf(
+            "add_privacy_dir",
+            "remove_privacy_dir",
+            "add_protected_app",
+            "remove_protected_app",
+            "set_phone_use",
+            "set_privacy_only_local",
+            "set_auto_approve_safe_write",
+            "set_system_prompt",
+            "set_max_steps"
+        )
+
         val ALL_ACTIONS = listOf(
             "get_status",
             "switch_model",
@@ -932,16 +736,7 @@ class AppControlTool(
             "release_local_model",
             "trigger_ocr_scan",
             "revert_file_batch",
-            "add_privacy_dir",
-            "remove_privacy_dir",
-            "add_protected_app",
-            "remove_protected_app",
-            "set_phone_use",
-            "set_privacy_only_local",
-            "set_auto_approve_safe_write",
             "set_background_ocr",
-            "set_system_prompt",
-            "set_max_steps",
             "clear_ocr_cache"
         )
     }

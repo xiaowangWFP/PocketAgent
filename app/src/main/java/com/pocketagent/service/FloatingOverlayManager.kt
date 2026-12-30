@@ -51,6 +51,8 @@ import android.widget.TextView
 import androidx.core.content.ContextCompat
 import com.pocketagent.core.agent.ApprovalDecision
 import com.pocketagent.core.agent.PendingApproval
+import com.pocketagent.ui.chat.VoiceInputPolicy
+import java.util.Locale
 import kotlin.math.abs
 
 /**
@@ -139,6 +141,40 @@ class FloatingOverlayManager(
     private val previewPhaseRunnables = mutableListOf<Runnable>()
     private var dockAnimator: ValueAnimator? = null
     private var speechRecognizer: SpeechRecognizer? = null
+    private var voiceReadyOrActive: Boolean = false
+    private var voiceStopRequested: Boolean = false
+    private var lastPartialVoiceText: String = ""
+
+    private val voiceStartupWatchdog = Runnable {
+        if (!isListeningVoice || voiceStopRequested || voiceReadyOrActive || lastPartialVoiceText.isNotBlank()) {
+            return@Runnable
+        }
+        isListeningVoice = false
+        voiceReadyOrActive = false
+        lastPartialVoiceText = ""
+        destroySpeechRecognizer()
+        updateVoiceButtonStyle(listening = false)
+        applyStatusText("系统语音服务无响应，请打开主界面使用语音输入")
+    }
+
+    private val voiceStopFinalizeRunnable = Runnable {
+        if (!isListeningVoice && lastPartialVoiceText.isBlank()) return@Runnable
+        val committed = lastPartialVoiceText
+        cancelVoiceWatchdogs()
+        isListeningVoice = false
+        voiceReadyOrActive = false
+        voiceStopRequested = false
+        lastPartialVoiceText = ""
+        destroySpeechRecognizer()
+        updateVoiceButtonStyle(listening = false)
+        if (committed.isNotBlank()) {
+            inputEditView?.setText(committed)
+            inputEditView?.setSelection(committed.length)
+            submitCurrentInput()
+        } else {
+            applyStatusText("未识别到语音内容")
+        }
+    }
 
     private var persistentMode: Boolean = false
     private var isAgentRunning: Boolean = false
@@ -1326,6 +1362,11 @@ class FloatingOverlayManager(
             applyStatusText("当前设备不支持应用内语音识别")
             return
         }
+        cancelVoiceWatchdogs()
+        voiceReadyOrActive = false
+        voiceStopRequested = false
+        lastPartialVoiceText = ""
+
         val sr = speechRecognizer ?: runCatching {
             SpeechRecognizer.createSpeechRecognizer(context).also { instance ->
                 instance.setRecognitionListener(voiceListener)
@@ -1336,31 +1377,56 @@ class FloatingOverlayManager(
         }
         speechRecognizer = sr
 
+        val langTag = Locale.getDefault().toLanguageTag().let { tag ->
+            if (tag.startsWith("zh", ignoreCase = true) || tag.startsWith("en", ignoreCase = true)) tag else "zh-CN"
+        }
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "zh-CN")
+            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, langTag)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, langTag)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
         }
         runCatching {
             isListeningVoice = true
             updateVoiceButtonStyle(listening = true)
             applyStatusText("正在聆听…")
             sr.startListening(intent)
+            mainHandler.postDelayed(voiceStartupWatchdog, 2_500L)
         }.onFailure {
+            cancelVoiceWatchdogs()
             isListeningVoice = false
+            destroySpeechRecognizer()
             updateVoiceButtonStyle(listening = false)
             applyStatusText("语音识别启动失败")
         }
     }
 
     private fun stopVoiceRecognition(resetLabel: Boolean) {
+        mainHandler.removeCallbacks(voiceStartupWatchdog)
         if (isListeningVoice) {
-            isListeningVoice = false
+            voiceStopRequested = true
             runCatching { speechRecognizer?.stopListening() }
+            mainHandler.removeCallbacks(voiceStopFinalizeRunnable)
+            mainHandler.postDelayed(voiceStopFinalizeRunnable, 1_500L)
         }
         if (resetLabel) {
             updateVoiceButtonStyle(listening = false)
+        }
+    }
+
+    private fun cancelVoiceWatchdogs() {
+        mainHandler.removeCallbacks(voiceStartupWatchdog)
+        mainHandler.removeCallbacks(voiceStopFinalizeRunnable)
+    }
+
+    private fun destroySpeechRecognizer() {
+        val sr = speechRecognizer
+        speechRecognizer = null
+        if (sr != null) {
+            runCatching { sr.cancel() }
+            runCatching { sr.destroy() }
         }
     }
 
@@ -1380,40 +1446,62 @@ class FloatingOverlayManager(
 
     private val voiceListener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {
+            voiceReadyOrActive = true
+            mainHandler.removeCallbacks(voiceStartupWatchdog)
             isListeningVoice = true
             updateVoiceButtonStyle(listening = true)
         }
 
-        override fun onBeginningOfSpeech() = Unit
+        override fun onBeginningOfSpeech() {
+            voiceReadyOrActive = true
+            mainHandler.removeCallbacks(voiceStartupWatchdog)
+        }
+
         override fun onRmsChanged(rmsdB: Float) = Unit
         override fun onBufferReceived(buffer: ByteArray?) = Unit
 
         override fun onEndOfSpeech() {
-            isListeningVoice = false
-            updateVoiceButtonStyle(listening = false)
+            mainHandler.removeCallbacks(voiceStartupWatchdog)
+            if (isListeningVoice) {
+                mainHandler.removeCallbacks(voiceStopFinalizeRunnable)
+                mainHandler.postDelayed(voiceStopFinalizeRunnable, 1_500L)
+            }
         }
 
         override fun onError(error: Int) {
+            cancelVoiceWatchdogs()
+            val captured = lastPartialVoiceText
+            val wasStopped = voiceStopRequested
             isListeningVoice = false
+            voiceReadyOrActive = false
+            voiceStopRequested = false
+            lastPartialVoiceText = ""
+            destroySpeechRecognizer()
             updateVoiceButtonStyle(listening = false)
-            val msg = when (error) {
-                SpeechRecognizer.ERROR_NO_MATCH -> "未识别到语音内容"
-                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "未检测到说话"
-                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "请先在应用内授予麦克风权限"
-                SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "语音识别网络异常"
-                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "语音服务繁忙，请稍后再试"
-                else -> "语音识别失败（$error）"
+
+            if (captured.isNotBlank() &&
+                (wasStopped || VoiceInputPolicy.shouldCommitPartialOnError(error))
+            ) {
+                inputEditView?.setText(captured)
+                inputEditView?.setSelection(captured.length)
+                submitCurrentInput()
+                return
             }
-            applyStatusText(msg)
+            applyStatusText(VoiceInputPolicy.formatErrorMessage(error))
         }
 
         override fun onResults(results: Bundle?) {
+            cancelVoiceWatchdogs()
+            val captured = lastPartialVoiceText
             isListeningVoice = false
+            voiceReadyOrActive = false
+            voiceStopRequested = false
+            lastPartialVoiceText = ""
             updateVoiceButtonStyle(listening = false)
-            val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                ?.firstOrNull()
-                ?.trim()
-                .orEmpty()
+            val text = VoiceInputPolicy.extractBestTranscript(
+                primary = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION),
+                unstable = results?.getStringArrayList("android.speech.extra.UNSTABLE_TEXT")
+            ) ?: captured
             if (text.isNotEmpty()) {
                 inputEditView?.setText(text)
                 inputEditView?.setSelection(text.length)
@@ -1424,11 +1512,14 @@ class FloatingOverlayManager(
         }
 
         override fun onPartialResults(partialResults: Bundle?) {
-            val partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                ?.firstOrNull()
-                ?.trim()
-                .orEmpty()
+            voiceReadyOrActive = true
+            mainHandler.removeCallbacks(voiceStartupWatchdog)
+            val partial = VoiceInputPolicy.extractBestTranscript(
+                primary = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION),
+                unstable = partialResults?.getStringArrayList("android.speech.extra.UNSTABLE_TEXT")
+            ).orEmpty()
             if (partial.isNotEmpty()) {
+                lastPartialVoiceText = partial
                 inputEditView?.setText(partial)
                 inputEditView?.setSelection(partial.length)
             }
@@ -1446,10 +1537,12 @@ class FloatingOverlayManager(
         dismissSelectionPopup()
         dockAnimator?.cancel()
         dockAnimator = null
-        stopVoiceRecognition(resetLabel = false)
-        runCatching { speechRecognizer?.cancel() }
-        runCatching { speechRecognizer?.destroy() }
-        speechRecognizer = null
+        cancelVoiceWatchdogs()
+        isListeningVoice = false
+        voiceReadyOrActive = false
+        voiceStopRequested = false
+        lastPartialVoiceText = ""
+        destroySpeechRecognizer()
         mascotView?.onConfigChangedCallback = null
         mascotView?.stopAnimation()
 

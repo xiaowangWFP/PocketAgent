@@ -31,6 +31,15 @@ class ModelRouter(
     suspend fun getActiveProfile(): ModelProfile? =
         dao.getActive()?.toDomain() ?: dao.getAllSync().firstOrNull()?.toDomain()
 
+    suspend fun listAllProfiles(): List<ModelProfile> =
+        dao.getAllSync().map { it.toDomain() }
+
+    fun getApiKey(profile: ModelProfile): String? =
+        securePrefs.getSecret(profile.apiKeyRef)
+
+    fun getCachedEndpointModels(baseUrl: String?): List<RemoteModelMetadata>? =
+        metadataCache.getEndpointModels(baseUrl)
+
     suspend fun seedDefaultsIfEmpty() {
         if (dao.count() > 0) return
         val deepSeek = ModelProfileEntity(

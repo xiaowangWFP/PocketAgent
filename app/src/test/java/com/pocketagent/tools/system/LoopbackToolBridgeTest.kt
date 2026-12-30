@@ -2,6 +2,7 @@ package com.pocketagent.tools.system
 
 import com.pocketagent.core.agent.ExecutionMode
 import com.pocketagent.core.agent.RiskLevel
+import com.pocketagent.core.agent.SessionApprovalPolicy
 import com.pocketagent.core.agent.TurnPrivacyGrant
 import com.pocketagent.tools.AgentTool
 import com.pocketagent.tools.ToolResult
@@ -181,5 +182,24 @@ class LoopbackToolBridgeTest {
         assertEquals(200, mode4.dispatch("android_intent", "{}").httpStatus)
         assertEquals(200, mode4.dispatch("edit_text_file", "{}").httpStatus)
         assertEquals(429, mode4.dispatch("edit_text_file", "{}").httpStatus)
+    }
+
+    @Test
+    fun dispatcher_respectsExternalJumpSessionPolicyEvenInMode4() = runTest {
+        var jumpPolicy = SessionApprovalPolicy.ASK
+        val intentTool = stubTool("android_intent", RiskLevel.READ_ONLY)
+        val dispatcher = DefaultToolBridgeDispatcher(
+            toolLookup = { if (it == "android_intent") intentTool else null },
+            listToolNames = { listOf("android_intent") },
+            grant = TurnPrivacyGrant(mode = ExecutionMode.UNRESTRICTED),
+            privacyDirectories = emptySet(),
+            phoneUseEnabled = false,
+            externalJumpPolicyProvider = { jumpPolicy }
+        )
+        assertEquals(403, dispatcher.dispatch("android_intent", """{"action":"launch_app","query":"设置"}""").httpStatus)
+        jumpPolicy = SessionApprovalPolicy.DENY_FOR_SESSION
+        assertEquals(403, dispatcher.dispatch("android_intent", """{"action":"launch_app","query":"设置"}""").httpStatus)
+        jumpPolicy = SessionApprovalPolicy.ALLOW_FOR_SESSION
+        assertEquals(200, dispatcher.dispatch("android_intent", """{"action":"launch_app","query":"设置"}""").httpStatus)
     }
 }

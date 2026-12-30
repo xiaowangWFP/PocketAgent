@@ -11,6 +11,7 @@ import com.pocketagent.core.llm.ToolDefinition
 import com.pocketagent.tools.AgentTool
 import com.pocketagent.tools.ToolRegistry
 import com.pocketagent.tools.ToolResult
+import com.pocketagent.tools.phoneuse.PhoneActionTool
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.filterNotNull
@@ -351,5 +352,161 @@ class ExecutionPolicyTest {
 
         assertTrue(PrivacyShield.isSensitiveMutationWhenTainted(deviceTool, buildJsonObject { put("action", "clipboard_write") }))
         assertFalse(PrivacyShield.isSensitiveMutationWhenTainted(deviceTool, buildJsonObject { put("action", "clipboard_read") }))
+
+        val appControlStub = object : AgentTool {
+            override val name = "app_control"
+            override val description = "app_control"
+            override val parametersSchema = buildJsonObject { put("type", "object") }
+            override val riskLevel = RiskLevel.READ_ONLY
+            override fun evaluateRiskLevel(args: JsonObject): RiskLevel =
+                if (args["action"]?.toString()?.contains("get_status") == true) RiskLevel.READ_ONLY else RiskLevel.SAFE_WRITE
+            override suspend fun execute(args: JsonObject, approvedSelection: Set<String>?) = ToolResult(true, "ok")
+        }
+        assertTrue(PrivacyShield.isSensitiveMutationWhenTainted(appControlStub, buildJsonObject { put("action", "switch_model") }))
+        assertFalse(PrivacyShield.isSensitiveMutationWhenTainted(appControlStub, buildJsonObject { put("action", "get_status") }))
+
+        val pythonStub = stubTool("run_python", RiskLevel.SAFE_WRITE)
+        assertFalse(PrivacyShield.isToolExposedInMode(pythonStub, ExecutionMode.CHAT_READ_ONLY, false))
+        assertTrue(PrivacyShield.isToolExposedInMode(pythonStub, ExecutionMode.AUTO_DECIDE, false))
+        assertTrue(PrivacyShield.isSensitiveMutationWhenTainted(pythonStub, buildJsonObject { put("code", "print(1)") }))
+    }
+
+    @Test
+    fun isExternalJumpAction_andPhoneSelfUiBlock_areAccurate() {
+        fun stub(toolName: String) = object : AgentTool {
+            override val name = toolName
+            override val description = toolName
+            override val parametersSchema = buildJsonObject { put("type", "object") }
+            override val riskLevel = RiskLevel.READ_ONLY
+            override suspend fun execute(args: JsonObject, approvedSelection: Set<String>?) = ToolResult(true, "ok")
+        }
+        val intentTool = stub("android_intent")
+        val phoneTool = stub("phone_action")
+
+        listOf(
+            "launch_app", "open_file", "open_url", "open_settings", "share_content",
+            "dial_phone", "compose_sms", "compose_email", "navigate_map", "start_intent"
+        ).forEach { act ->
+            assertTrue(act, PrivacyShield.isExternalJumpAction(intentTool, buildJsonObject { put("action", act) }))
+        }
+        assertFalse(PrivacyShield.isExternalJumpAction(intentTool, buildJsonObject { put("action", "list_apps") }))
+        assertFalse(PrivacyShield.isExternalJumpAction(intentTool, buildJsonObject { put("action", "app_info") }))
+        assertFalse(PrivacyShield.isExternalJumpAction(intentTool, buildJsonObject { put("action", "set_alarm"); put("skipUi", true) }))
+        assertTrue(PrivacyShield.isExternalJumpAction(intentTool, buildJsonObject { put("action", "set_alarm"); put("skipUi", false) }))
+        assertTrue(PrivacyShield.isExternalJumpAction(intentTool, buildJsonObject { put("action", "set_timer"); put("skipUi", false) }))
+
+        assertTrue(PrivacyShield.isExternalJumpAction(phoneTool, buildJsonObject { put("action", "launch_app") }))
+        assertTrue(PrivacyShield.isExternalJumpAction(phoneTool, buildJsonObject { put("action", "home") }))
+        assertTrue(PrivacyShield.isExternalJumpAction(phoneTool, buildJsonObject { put("action", "recents") }))
+        assertFalse(PrivacyShield.isExternalJumpAction(phoneTool, buildJsonObject { put("action", "click_node") }))
+        assertFalse(PrivacyShield.isExternalJumpAction(phoneTool, buildJsonObject { put("action", "swipe") }))
+
+        assertTrue(PhoneActionTool.isSelfUiBlocked("click_node", "com.pocketagent"))
+        assertTrue(PhoneActionTool.isSelfUiBlocked("tap", "com.pocketagent"))
+        assertTrue(PhoneActionTool.isSelfUiBlocked("input_text", "com.pocketagent"))
+        assertTrue(PhoneActionTool.isSelfUiBlocked("swipe", "com.pocketagent"))
+        assertFalse(PhoneActionTool.isSelfUiBlocked("launch_app", "com.pocketagent"))
+        assertFalse(PhoneActionTool.isSelfUiBlocked("click_node", "com.android.settings"))
+    }
+
+    @Test
+    fun externalJump_requiresConfirmationInMode4_andRemembersPerSession() = runTest {
+        val guard = SafetyGuard()
+        var jumpExecCount = 0
+        var listExecCount = 0
+        val intentTool = object : AgentTool {
+            override val name = "android_intent"
+            override val description = "intent"
+            override val parametersSchema = buildJsonObject { put("type", "object") }
+            override val riskLevel = RiskLevel.READ_ONLY
+            override suspend fun execute(args: JsonObject, approvedSelection: Set<String>?): ToolResult {
+                jumpExecCount++
+                return ToolResult(true, "jumped:$jumpExecCount")
+            }
+        }
+        val listTool = object : AgentTool {
+            override val name = "list_directory"
+            override val description = "list"
+            override val parametersSchema = buildJsonObject { put("type", "object") }
+            override val riskLevel = RiskLevel.READ_ONLY
+            override suspend fun execute(args: JsonObject, approvedSelection: Set<String>?): ToolResult {
+                listExecCount++
+                return ToolResult(true, "listed:$listExecCount")
+            }
+        }
+        val runtime = AgentRuntime(
+            toolRegistry = ToolRegistry(listOf(intentTool, listTool)),
+            safetyGuard = guard,
+            executionModeProvider = { ExecutionMode.UNRESTRICTED }
+        )
+
+        // sess_1: first jump (paired with READ_ONLY list_directory) still prompts; allow & remember
+        val p1 = FakeProvider(
+            listOf(
+                listOf(
+                    LlmStreamEvent.ToolCallCompleted(
+                        listOf(
+                            ToolCallRequest("j1", "android_intent", """{"action":"open_file","path":"/sdcard/a.jpg"}"""),
+                            ToolCallRequest("l1", "list_directory", """{"path":"/sdcard"}""")
+                        )
+                    ),
+                    LlmStreamEvent.Done
+                ),
+                listOf(
+                    LlmStreamEvent.ToolCallCompleted(
+                        listOf(ToolCallRequest("j2", "android_intent", """{"action":"launch_app","query":"设置"}"""))
+                    ),
+                    LlmStreamEvent.Done
+                ),
+                listOf(LlmStreamEvent.TextDelta("done"), LlmStreamEvent.Done)
+            )
+        )
+        val run1 = async { runtime.run(p1, "sys", emptyList(), "打开", sessionId = "sess_1").toList() }
+        val apr1 = guard.pendingApproval.filterNotNull().first()
+        assertEquals(ApprovalCategory.EXTERNAL_JUMP, apr1.category)
+        assertEquals("sess_1", apr1.sessionKey)
+        guard.submitDecision(apr1.approvalId, ApprovalDecision.Approved(null, rememberForSession = true))
+        val c1 = run1.await().filterIsInstance<AgentEvent.RunCompleted>().single()
+        assertEquals(2, jumpExecCount)
+        assertEquals(1, listExecCount)
+        assertTrue(c1.toolSteps.all { it.success })
+
+        // sess_2: separate session must still prompt
+        val p2 = FakeProvider(
+            listOf(
+                listOf(
+                    LlmStreamEvent.ToolCallCompleted(
+                        listOf(ToolCallRequest("j3", "android_intent", """{"action":"open_url","url":"https://example.com"}"""))
+                    ),
+                    LlmStreamEvent.Done
+                ),
+                listOf(LlmStreamEvent.TextDelta("done"), LlmStreamEvent.Done)
+            )
+        )
+        val run2 = async { runtime.run(p2, "sys", emptyList(), "跳转", sessionId = "sess_2").toList() }
+        val apr2 = guard.pendingApproval.filterNotNull().first()
+        assertEquals("sess_2", apr2.sessionKey)
+        guard.submitDecision(apr2.approvalId, ApprovalDecision.Rejected("拒绝", rememberForSession = true))
+        val c2 = run2.await().filterIsInstance<AgentEvent.RunCompleted>().single()
+        assertEquals(2, jumpExecCount)
+        assertFalse(c2.toolSteps.single().success)
+
+        // sess_2 again: remembered DENY rejects without prompting
+        val p3 = FakeProvider(
+            listOf(
+                listOf(
+                    LlmStreamEvent.ToolCallCompleted(
+                        listOf(ToolCallRequest("j4", "android_intent", """{"action":"launch_app","query":"微信"}"""))
+                    ),
+                    LlmStreamEvent.Done
+                ),
+                listOf(LlmStreamEvent.TextDelta("stopped"), LlmStreamEvent.Done)
+            )
+        )
+        val c3 = runtime.run(p3, "sys", emptyList(), "再跳", sessionId = "sess_2").toList()
+            .filterIsInstance<AgentEvent.RunCompleted>().single()
+        assertEquals(2, jumpExecCount)
+        assertFalse(c3.toolSteps.single().success)
+        assertTrue(c3.toolSteps.single().outputPreview.contains("本对话拒绝跳转"))
     }
 }

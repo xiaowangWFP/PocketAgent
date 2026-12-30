@@ -93,31 +93,48 @@ class PhoneActionTool(
     }
 
     override fun buildApprovalPreview(args: JsonObject): List<DiffPreview> {
-        val action = args["action"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val action = args["action"]?.jsonPrimitive?.contentOrNull?.lowercase()?.trim().orEmpty()
         val nodeId = args["nodeId"]?.jsonPrimitive?.intOrNull
         val node = nodeId?.let { AgentAccessibilityService.currentInstance?.getCachedNode(it) }
         val assessment = assess(args)
         val desc = when {
+            action == "launch_app" -> args["app"]?.jsonPrimitive?.contentOrNull.orEmpty().ifBlank { "外部应用" }
+            action == "home" -> "返回系统桌面"
+            action == "recents" -> "打开最近任务"
             node != null -> "[$nodeId] ${node.label.ifBlank { node.role }}"
             action == "tap" -> "(${args["x"]?.jsonPrimitive?.floatOrNull}, ${args["y"]?.jsonPrimitive?.floatOrNull})"
             action == "input_text" -> "输入：${args["text"]?.jsonPrimitive?.contentOrNull.orEmpty().take(30)}"
             else -> action
+        }
+        val target = when (action) {
+            "launch_app", "home", "recents" -> null
+            else -> assessment.reason
         }
         return listOf(
             DiffPreview(
                 id = "phone_act_1",
                 actionLabel = action.uppercase(),
                 source = desc,
-                target = assessment.reason
+                target = target
             )
         )
     }
 
     override fun buildApprovalTitle(args: JsonObject, previews: List<DiffPreview>): String =
-        "敏感屏幕操作确认"
+        when (args["action"]?.jsonPrimitive?.contentOrNull?.lowercase()?.trim()) {
+            "launch_app" -> "即将跳转外部应用"
+            "home" -> "即将离开应用返回桌面"
+            "recents" -> "即将切换最近任务"
+            else -> "敏感屏幕操作确认"
+        }
 
     override fun buildApprovalSummary(args: JsonObject, previews: List<DiffPreview>): String =
-        assess(args).reason
+        when (args["action"]?.jsonPrimitive?.contentOrNull?.lowercase()?.trim()) {
+            "launch_app" -> "将离开 PocketAgent 并打开外部应用：${args["app"]?.jsonPrimitive?.contentOrNull.orEmpty()}"
+            "home" -> "将离开 PocketAgent 返回系统桌面"
+            "recents" -> "将离开 PocketAgent 打开最近任务"
+            else -> assess(args).reason
+        }
 
     override suspend fun execute(args: JsonObject, approvedSelection: Set<String>?): ToolResult {
         val action = args["action"]?.jsonPrimitive?.contentOrNull?.lowercase()?.trim()
@@ -133,15 +150,13 @@ class PhoneActionTool(
             return ToolResult(false, assessment.reason)
         }
 
-        // Hard-block self-clicking PocketAgent's own UI outside unrestricted mode; use app_control instead
-        if (grant.mode != ExecutionMode.UNRESTRICTED && action in setOf("click_node", "tap", "input_text")) {
-            val activePkg = AgentAccessibilityService.currentInstance?.getCurrentPackage().orEmpty()
-            if (activePkg == "com.pocketagent") {
-                return ToolResult(
-                    false,
-                    "禁止通过 phone_action 模拟点击 PocketAgent 自身界面，请直接调用 app_control 工具操作本应用。"
-                )
-            }
+        // Hard-block operating PocketAgent's own UI in ALL modes (including UNRESTRICTED)
+        val activePkg = AgentAccessibilityService.currentInstance?.getCurrentPackage()
+        if (isSelfUiBlocked(action, activePkg)) {
+            return ToolResult(
+                false,
+                "安全拦截：任何模式下均严禁通过 phone_action 操作 PocketAgent 自身界面（防止越权修改设置或自点确认按钮）。"
+            )
         }
 
         if (action == "launch_app") {
@@ -268,5 +283,13 @@ class PhoneActionTool(
             customBlockedPackages = blockedPackagesProvider(),
             allowPasswordInput = allowPassword
         )
+    }
+
+    companion object {
+        private val SELF_BLOCKED_ACTIONS = setOf("click_node", "tap", "input_text", "swipe")
+
+        fun isSelfUiBlocked(action: String, activePackage: String?): Boolean =
+            activePackage?.trim() == "com.pocketagent" &&
+                action.trim().lowercase() in SELF_BLOCKED_ACTIONS
     }
 }

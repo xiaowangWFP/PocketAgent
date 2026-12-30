@@ -19,3 +19,5 @@ HANDOFF.md
 DEVELOPMENT_DOC.md
 design/
 scripts/
+__pycache__/
+*.pyc

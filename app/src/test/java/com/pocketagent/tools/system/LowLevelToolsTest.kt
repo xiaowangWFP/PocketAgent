@@ -33,8 +33,13 @@ class LowLevelToolsTest {
         assertNotNull(LocalShellTool.validateShellCommand("ls /tmp/secret_docs", sandbox, sandbox, privDirs, mode3))
 
         assertNull(LocalShellTool.validateShellCommand("cat /system/build.prop", sandbox, sandbox, privDirs, mode4))
-        assertNull(LocalShellTool.validateShellCommand("ls /data/data/com.pocketagent", sandbox, sandbox, privDirs, mode4))
-        assertNull(LocalShellTool.validateShellCommand("cat shared_prefs/foo.xml", sandbox, sandbox, privDirs, mode4))
+        assertNotNull(LocalShellTool.validateShellCommand("ls /data/data/com.pocketagent", sandbox, sandbox, privDirs, mode4))
+        assertNotNull(LocalShellTool.validateShellCommand("cat shared_prefs/foo.xml", sandbox, sandbox, privDirs, mode4))
+        assertNotNull(LocalShellTool.validateShellCommand("cat pocket_agent_settings.preferences_pb", sandbox, sandbox, privDirs, mode4))
+        assertNotNull(LocalShellTool.validateShellCommand("sqlite3 pocket_agent.db", sandbox, sandbox, privDirs, mode4))
+        assertNotNull(LocalShellTool.validateShellCommand("run-as com.pocketagent id", sandbox, sandbox, privDirs, mode4))
+        assertNotNull(LocalShellTool.validateShellCommand("pm grant com.pocketagent android.permission.READ_SMS", sandbox, sandbox, privDirs, mode4))
+        assertNotNull(LocalShellTool.validateShellCommand("settings put secure enabled_accessibility_services ''", sandbox, sandbox, privDirs, mode4))
         assertNull(LocalShellTool.validateShellCommand("cat .env", sandbox, sandbox, privDirs, mode4))
         assertNull(LocalShellTool.validateShellCommand("ls /tmp/secret_docs", sandbox, sandbox, privDirs, mode4))
 

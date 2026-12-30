@@ -129,7 +129,8 @@ class AgentRuntime(
         historyMessages: List<AgentMessage>,
         userInput: String,
         userImageBase64List: List<String>? = null,
-        onToolProgress: ((String) -> Unit)? = null
+        onToolProgress: ((String) -> Unit)? = null,
+        sessionId: String? = null
     ): Flow<AgentEvent> = flow {
         val workingMessages = mutableListOf<AgentMessage>()
         if (systemPrompt.isNotBlank()) {
@@ -419,6 +420,7 @@ class AgentRuntime(
             }
             val canRunParallel = parsedCalls.size > 1 && parsedCalls.all { (_, args, tool) ->
                 tool != null &&
+                    !PrivacyShield.isExternalJumpAction(tool, args) &&
                     runCatching { tool.evaluateRiskLevel(args) }.getOrNull() == RiskLevel.READ_ONLY &&
                     (mode != ExecutionMode.CHAT_READ_ONLY || PrivacyShield.isToolActionAllowedInChatReadOnly(tool, args))
             }
@@ -594,7 +596,8 @@ class AgentRuntime(
                                     autoApproveSafeWrite = autoApproveSafeWriteProvider(),
                                     mode = mode,
                                     grant = turnGrant,
-                                    isSandboxAction = sandboxChecker?.invoke(tool, parsedArgs) == true
+                                    isSandboxAction = sandboxChecker?.invoke(tool, parsedArgs) == true,
+                                    sessionKey = sessionId
                                 )
                             } else {
                                 safetyGuard.checkAndAwaitApproval(

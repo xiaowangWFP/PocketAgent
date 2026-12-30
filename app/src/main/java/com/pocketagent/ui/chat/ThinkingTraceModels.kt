@@ -221,6 +221,9 @@ fun summarizeToolCategories(toolCalls: List<ThinkingTraceItem.ToolCall>): String
             call.toolName == "content_provider" -> "读取系统数据"
             call.toolName == "phone_get_screen" || call.toolName == "phone_action" -> "屏幕操控"
             call.toolName == "web_browser" -> "浏览网页"
+            call.toolName == "search_images" -> "搜索图片"
+            call.toolName == "run_ffmpeg" -> "音视频处理"
+            call.toolName == "generate_image" -> "生成图片"
             call.toolName == "calculate_data" -> "数据计算"
             call.toolName == "manage_plan" -> "规划步骤"
             call.toolName == "save_memory" -> "更新记忆"
@@ -358,6 +361,20 @@ fun formatToolRowDisplay(item: ThinkingTraceItem.ToolCall, isRunning: Boolean): 
             val urlHost = str("url")?.substringAfter("://")?.substringBefore("/")?.take(28)
             val detail = q?.let { "搜索「${it.take(22)}」" } ?: urlHost ?: str("action") ?: "网页"
             ToolRowDisplay(doneVerb("浏览"), detail)
+        }
+        "search_images" -> {
+            val q = str("query")?.let { "「${it.take(22)}」" } ?: "图片"
+            ToolRowDisplay(doneVerb("搜图"), q)
+        }
+        "run_ffmpeg" -> {
+            val mode = str("mode")?.lowercase() ?: "ffmpeg"
+            val verb = if (mode == "ffprobe") doneVerb("探测") else doneVerb("处理")
+            val argPreview = str("arguments")?.replace(Regex("\\s+"), " ")?.take(30) ?: "音视频媒体"
+            ToolRowDisplay(verb, argPreview)
+        }
+        "generate_image" -> {
+            val p = str("prompt")?.let { "「${it.take(22)}」" } ?: "图片"
+            ToolRowDisplay(doneVerb("生图"), p)
         }
         "manage_plan" -> ToolRowDisplay(doneVerb("更新"), "执行计划")
         "calculate_data" -> ToolRowDisplay(doneVerb("计算"), "数据汇总")

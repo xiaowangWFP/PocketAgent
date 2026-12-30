@@ -26,6 +26,8 @@ import com.pocketagent.core.agent.currentPrivacyGrant
 import com.pocketagent.core.llm.ModelRouter
 import com.pocketagent.core.llm.OpenAiCompatibleProvider
 import com.pocketagent.core.llm.ProviderType
+import com.pocketagent.core.media.ImageLoadHint
+import com.pocketagent.core.media.ImageLoadHintStore
 import com.pocketagent.tools.ToolResult
 import com.pocketagent.tools.file.OfflineOcrEngine
 import com.pocketagent.tools.reportToolProgress
@@ -69,7 +71,8 @@ data class MiniBrowserState(
 class MiniBrowserEngine(
     private val appContext: Context,
     private val modelRouter: ModelRouter? = null,
-    private val offlineOcrEngine: OfflineOcrEngine? = null
+    private val offlineOcrEngine: OfflineOcrEngine? = null,
+    private val imageLoadHintStore: ImageLoadHintStore? = null
 ) : MiniBrowserBackend {
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -803,6 +806,21 @@ class MiniBrowserEngine(
     private suspend fun extractCurrentPage(): ExtractedWebPage? {
         val raw = evaluateJs(WebContentExtractor.EXTRACT_PAGE_JS) ?: return null
         val page = WebContentExtractor.parseExtractedPage(raw) ?: return null
+        if (page.mediaCards.isNotEmpty() && imageLoadHintStore != null) {
+            val pageRef = page.url.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+            for (card in page.mediaCards) {
+                if (card.coverUrl.isNotBlank()) {
+                    imageLoadHintStore.put(
+                        primaryUrl = card.coverUrl,
+                        hint = ImageLoadHint(
+                            fallbackUrl = null,
+                            referer = pageRef,
+                            fallbackReferer = pageRef
+                        )
+                    )
+                }
+            }
+        }
         _state.value = _state.value.copy(
             url = page.url.ifBlank { _state.value.url },
             title = page.title.ifBlank { _state.value.title }

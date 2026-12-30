@@ -1,5 +1,8 @@
 package com.pocketagent.service
 
+import com.pocketagent.core.media.InlineMediaType
+import com.pocketagent.core.media.MediaSourceClassifier
+
 data class OverlayChatEntry(
     val role: String,
     val content: String
@@ -10,6 +13,31 @@ data class OverlayChatEntry(
  * for the floating overlay bubble.
  */
 object OverlayConversationFormatter {
+
+    private val linkedImageRegex = Regex(
+        "\\[!\\[([^]]*)]\\((?:<[^>]+>|[^()\\n]*(?:\\([^()\\n]*\\)[^()\\n]*)*)\\)]\\((<[^>]+>|[^()\\n]*(?:\\([^()\\n]*\\)[^()\\n]*)*)\\)"
+    )
+    private val markdownImageRegex = Regex("!\\[([^]]*)]\\((<[^>]+>|[^()\\n]*(?:\\([^()\\n]*\\)[^()\\n]*)*)\\)")
+
+    fun replaceMarkdownImages(raw: String): String {
+        val afterLinked = linkedImageRegex.replace(raw) { match ->
+            val alt = match.groupValues[1].trim()
+            val targetUrl = match.groupValues[2].trim().removePrefix("<").removeSuffix(">")
+            val isVideo = MediaSourceClassifier.detectPlatform(targetUrl).isVideoPlatform
+            val kind = if (isVideo) "视频链接" else "链接"
+            if (alt.isNotEmpty()) "[$kind：$alt]" else "[$kind]"
+        }
+        return markdownImageRegex.replace(afterLinked) { match ->
+            val alt = match.groupValues[1].trim()
+            val target = match.groupValues[2].trim().removePrefix("<").removeSuffix(">")
+            val kind = when (MediaSourceClassifier.classify(target)) {
+                InlineMediaType.AUDIO -> "音频"
+                InlineMediaType.VIDEO -> "视频"
+                InlineMediaType.IMAGE -> "图片"
+            }
+            if (alt.isNotEmpty()) "[$kind：$alt]" else "[$kind]"
+        }
+    }
 
     fun formatTranscript(
         entries: List<OverlayChatEntry>,
@@ -26,7 +54,7 @@ object OverlayConversationFormatter {
         val blocks = visible.mapIndexed { idx, entry ->
             val isLast = idx == visible.lastIndex
             val maxChars = if (isLast) maxCharsLastEntry else maxCharsPerOldEntry
-            val cleaned = entry.content.trim()
+            val cleaned = replaceMarkdownImages(entry.content.trim())
             val body = if (cleaned.length > maxChars) {
                 cleaned.take(maxChars).trimEnd() + "…"
             } else {
@@ -65,7 +93,7 @@ object OverlayConversationFormatter {
         historyTranscript: String,
         liveAssistantOutput: String
     ): String {
-        val live = liveAssistantOutput.trim()
+        val live = replaceMarkdownImages(liveAssistantOutput.trim())
         if (live.isEmpty()) return historyTranscript
         if (historyTranscript.isBlank()) return "助手：\n$live"
         return "$historyTranscript\n\n助手：\n$live"
